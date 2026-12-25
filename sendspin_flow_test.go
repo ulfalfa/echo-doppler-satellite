@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/ecdh"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"log"
@@ -23,9 +24,21 @@ type fakeServer struct {
 	hash []byte          // handshake hash of the current session
 	send *noiseCipher    // server to player
 	recv *noiseCipher    // player to server
+
+	// the player's clock as of its last time request, to tell what the
+	// server's time is now
+	clientClock int64
+	clockAt     time.Time
+	offset      int64
 }
 
 func newTestPlayer(t *testing.T, volume int, unpaired bool) (*sendspinPlayer, *httptest.Server) {
+	p, srv, _ := newTestPlayerWithOutput(t, volume, unpaired)
+	return p, srv
+}
+
+// newTestPlayerWithOutput also returns the memory the audio is written to.
+func newTestPlayerWithOutput(t *testing.T, volume int, unpaired bool) (*sendspinPlayer, *httptest.Server, *testOutput) {
 	t.Helper()
 	dir := t.TempDir()
 	identity, err := loadIdentity(filepath.Join(dir, "key"))
@@ -36,13 +49,15 @@ func newTestPlayer(t *testing.T, volume int, unpaired bool) (*sendspinPlayer, *h
 	if err != nil {
 		t.Fatal(err)
 	}
+	out := &testOutput{}
 	cfg := deviceConfig{friendlyName: "Echo Test", macAddress: "AA:BB:CC:DD:EE:FF", model: "Echo", serverInfo: "echosat test"}
-	p := &sendspinPlayer{log: log.New(io.Discard, "", 0), identity: identity, cfg: cfg, plat: &fakePlatform{volume: volume}, store: store, unpairedAccess: unpaired}
+	p := &sendspinPlayer{log: log.New(io.Discard, "", 0), identity: identity, cfg: cfg, plat: &fakePlatform{volume: volume}, store: store, unpairedAccess: unpaired,
+		openSink: out.open, outputLeadUS: 20_000}
 	mux := http.NewServeMux()
 	mux.HandleFunc(sendspinPath, p.handle)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return p, srv
+	return p, srv, out
 }
 
 func (f *fakeServer) sendText(msgType string, payload any) []byte {
@@ -237,6 +252,7 @@ func (f *fakeServer) answerBurst(offset int64) {
 	for i := 0; i < timeBurstSize; i++ {
 		p := f.expect("client/time")
 		t1 := int64(p["client_transmitted"].(float64))
+		f.clientClock, f.clockAt, f.offset = t1, time.Now(), offset
 		f.sendEncrypted("server/time", map[string]int64{
 			"client_transmitted": t1, "server_received": t1 + offset + 300, "server_transmitted": t1 + offset + 310,
 		})
@@ -513,4 +529,126 @@ func TestAbortKeepsNoRecord(t *testing.T) {
 	if p.store.RecordCount() != 0 {
 		t.Error("an aborted pairing must not leave a record")
 	}
+}
+
+// serverNow is the server's clock now, as the player sees it.
+func (f *fakeServer) serverNow() int64 {
+	return f.clientClock + time.Since(f.clockAt).Microseconds() + f.offset
+}
+
+func (f *fakeServer) sendBinary(plain []byte) {
+	f.t.Helper()
+	ct, err := f.send.Encrypt(nil, plain)
+	mustNoise(f.t, err)
+	f.c.send(f.t, true, wsBinary, ct)
+}
+
+func sendspinAudioMessage(ts int64, data []byte) []byte {
+	b := []byte{binaryPlayerAudio}
+	b = binary.BigEndian.AppendUint64(b, uint64(ts))
+	b = binary.BigEndian.AppendUint32(b, 0)
+	return append(b, data...)
+}
+
+func streamStartPayload(codec string, rate int) map[string]any {
+	return map[string]any{
+		"server_transmitted": 0,
+		"player":             map[string]any{"codec": codec, "sample_rate": rate, "channels": 2, "bit_depth": 16},
+	}
+}
+
+// joinForPlayback does everything up to the first client/state.
+func joinForPlayback(t *testing.T, srv *httptest.Server, activities []string) *fakeServer {
+	t.Helper()
+	f := connectFakeServer(t, srv)
+	f.sendEncrypted("server/hello", map[string]any{"name": "Music Assistant"})
+	f.expect("client/hello")
+	f.sendEncrypted("server/activate", map[string]any{"activities": activities, "active_roles": []string{"player@v1"}})
+	f.answerBurst(1_000_000)
+	f.expect("client/state")
+	return f
+}
+
+func TestAudioOfAStreamIsPlayed(t *testing.T) {
+	_, srv, out := newTestPlayerWithOutput(t, 40, true)
+	f := joinForPlayback(t, srv, []string{"playback"})
+	f.sendEncrypted("stream/start", streamStartPayload("pcm", 48000))
+
+	ts := f.serverNow() + 150_000
+	a, b, c := frames(0, frames20ms), frames(frames20ms, frames20ms), frames(2*frames20ms, frames20ms)
+	f.sendBinary(sendspinAudioMessage(ts, a))
+	f.sendBinary(sendspinAudioMessage(ts+20_000, b))
+	f.sendBinary(sendspinAudioMessage(ts+40_000, c))
+	waitFor(t, "the audio on the output", func() bool { return endsWith(out, a, append(append([]byte(nil), b...), c...)) })
+	if got := out.last().format; got != stereo48 {
+		t.Errorf("output format = %+v", got)
+	}
+}
+
+func TestAudioWithoutThePlaybackActivityIsDiscarded(t *testing.T) {
+	_, srv, out := newTestPlayerWithOutput(t, 40, true)
+	f := joinForPlayback(t, srv, []string{}) // the role is active, the activity is not
+	f.sendEncrypted("stream/start", streamStartPayload("pcm", 48000))
+	f.sendBinary(sendspinAudioMessage(f.serverNow()+100_000, frames(0, frames20ms)))
+	time.Sleep(300 * time.Millisecond)
+	if out.last() != nil {
+		t.Error("audio without playback must not be played")
+	}
+}
+
+func TestStreamEndStopsTheOutputAndLaterAudioIsDiscarded(t *testing.T) {
+	_, srv, out := newTestPlayerWithOutput(t, 40, true)
+	f := joinForPlayback(t, srv, []string{"playback"})
+	f.sendEncrypted("stream/start", streamStartPayload("pcm", 48000))
+	f.sendBinary(sendspinAudioMessage(f.serverNow()+100_000, frames(0, frames20ms)))
+	waitFor(t, "the output", func() bool { return out.last() != nil && len(out.last().written()) > 0 })
+	first := out.last()
+	f.sendEncrypted("stream/end", map[string]any{})
+	waitFor(t, "the output to close", first.isClosed)
+	f.sendBinary(sendspinAudioMessage(f.serverNow()+100_000, frames(0, frames20ms)))
+	time.Sleep(300 * time.Millisecond)
+	if len(out.all()) != 1 {
+		t.Errorf("%d outputs, want audio after stream/end to be discarded", len(out.all()))
+	}
+}
+
+func TestStreamClearRestartsTheOutput(t *testing.T) {
+	_, srv, out := newTestPlayerWithOutput(t, 40, true)
+	f := joinForPlayback(t, srv, []string{"playback"})
+	f.sendEncrypted("stream/start", streamStartPayload("pcm", 48000))
+	f.sendBinary(sendspinAudioMessage(f.serverNow()+100_000, frames(0, frames20ms)))
+	waitFor(t, "the output", func() bool { return out.last() != nil && len(out.last().written()) > 0 })
+	first := out.last()
+	f.sendEncrypted("stream/clear", map[string]any{"roles": []string{"player"}}) // a seek
+	waitFor(t, "the output to close", first.isClosed)
+	f.sendBinary(sendspinAudioMessage(f.serverNow()+100_000, frames(500, frames20ms)))
+	waitFor(t, "a new output", func() bool { return len(out.all()) == 2 && len(out.last().written()) > 0 })
+}
+
+func TestStreamClearOfAnotherRoleKeepsTheOutput(t *testing.T) {
+	_, srv, out := newTestPlayerWithOutput(t, 40, true)
+	f := joinForPlayback(t, srv, []string{"playback"})
+	f.sendEncrypted("stream/start", streamStartPayload("pcm", 48000))
+	f.sendBinary(sendspinAudioMessage(f.serverNow()+100_000, frames(0, frames20ms)))
+	waitFor(t, "the output", func() bool { return out.last() != nil && len(out.last().written()) > 0 })
+	f.sendEncrypted("stream/clear", map[string]any{"roles": []string{"visualizer"}})
+	time.Sleep(150 * time.Millisecond)
+	if out.last().isClosed() {
+		t.Error("clearing another role must not stop the player")
+	}
+}
+
+func TestAFormatThePlayerDidNotOfferClosesTheConnection(t *testing.T) {
+	_, srv, _ := newTestPlayerWithOutput(t, 40, true)
+	f := joinForPlayback(t, srv, []string{"playback"})
+	f.sendEncrypted("stream/start", streamStartPayload("flac", 48000))
+	f.expectClosed()
+}
+
+func TestATooShortAudioChunkClosesTheConnection(t *testing.T) {
+	_, srv, _ := newTestPlayerWithOutput(t, 40, true)
+	f := joinForPlayback(t, srv, []string{"playback"})
+	f.sendEncrypted("stream/start", streamStartPayload("pcm", 48000))
+	f.sendBinary([]byte{binaryPlayerAudio, 1, 2, 3, 4})
+	f.expectClosed()
 }

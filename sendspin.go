@@ -5,6 +5,7 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +38,10 @@ type sendspinPlayer struct {
 	// unpairedAccess lets a server that is not paired use the player, once the
 	// operator has approved it there. Without it a server has to pair first.
 	unpairedAccess bool
+	// openSink starts the audio output; outputLeadUS is how long the sound
+	// takes from being written to being heard.
+	openSink     sinkOpener
+	outputLeadUS int64
 }
 
 // loadIdentity reads the client's static key, or makes a new one: the public
@@ -86,7 +92,8 @@ type sendspinMessage struct {
 }
 
 const (
-	binaryJSON = 0 // type of a binary message that carries a JSON message
+	binaryJSON        = 0 // type of a binary message that carries a JSON message
+	binaryPlayerAudio = 4 // type of an audio chunk for the player role
 
 	timeBurstSize     = 8               // time requests per burst, as the specification demands at least
 	timeBurstInterval = 5 * time.Second // bursts must start at most 10 s apart
@@ -94,7 +101,9 @@ const (
 	idleTimeout       = 90 * time.Second
 	handshakeTimeout  = 30 * time.Second
 
-	playerLeadTimeMS  = 500
+	// required_lead_time_ms is at least the audio the output path holds:
+	// the sink of the Echo alone takes about 630 ms.
+	playerLeadTimeMS  = 1500
 	playerMinBufferMS = 500
 	playerBufferBytes = 1 << 20
 
@@ -163,8 +172,13 @@ type sendspinSession struct {
 	filter      *timeFilter
 	activated   bool
 	playerRole  bool
+	playback    bool // 'playback' is among the activities
 	stateSent   bool
 	syncStarted bool
+
+	audio        *pcmPlayer
+	streamActive bool
+	format       pcmFormat
 }
 
 type timeReply struct {
@@ -371,6 +385,12 @@ func (s *sendspinSession) run() error {
 		if len(plain) == 0 {
 			return errors.New("an empty message")
 		}
+		if plain[0] == binaryPlayerAudio {
+			if err := s.onAudio(plain); err != nil {
+				return err
+			}
+			continue
+		}
 		if plain[0] != binaryJSON {
 			s.p.log.Printf("sendspin: binary message type %d (%d bytes) ignored", plain[0], len(plain)-1)
 			continue
@@ -401,6 +421,12 @@ func (s *sendspinSession) dispatch(msg sendspinMessage, received int64) error {
 		s.pendingLT = nil
 	case "server/unpair":
 		return s.onUnpair()
+	case "stream/start":
+		return s.onStreamStart(msg.Payload)
+	case "stream/clear":
+		return s.onStreamClear(msg.Payload)
+	case "stream/end":
+		return s.onStreamEnd(msg.Payload)
 	case "server/time":
 		var t struct {
 			ClientTransmitted int64 `json:"client_transmitted"`
@@ -468,11 +494,8 @@ func (s *sendspinSession) sendHello() error {
 		},
 		"supported_roles": []string{playerRole},
 		"player@v1_support": map[string]any{
-			"supported_formats": []playerFormat{
-				{Codec: "pcm", Channels: 2, SampleRate: 48000, BitDepth: 16},
-				{Codec: "pcm", Channels: 2, SampleRate: 44100, BitDepth: 16},
-			},
-			"buffer_capacity": playerBufferBytes,
+			"supported_formats": supportedFormats,
+			"buffer_capacity":   playerBufferBytes,
 		},
 		"supported_pair_methods": map[string]any{"pairing_psk": map[string]any{"locations": []string{"operator"}}},
 		"unpaired_access":        map[string]any{"enabled": s.p.unpairedAccess},
@@ -545,15 +568,22 @@ func (s *sendspinSession) onActivate(payload json.RawMessage) error {
 	if a.ActiveRoles != nil {
 		s.playerRole = contains(roles, playerRole)
 	}
+	wasPlayback := s.playback
+	s.playback = contains(a.Activities, "playback")
 	// the clock is needed once the player is active; before that (for example
 	// while pairing) there is nothing to schedule
 	startSync := s.playerRole && !s.syncStarted
 	if startSync {
 		s.syncStarted = true
 	}
+	stopAudio := wasPlayback && !s.playback
 	s.mu.Unlock()
 	if startSync {
 		go s.syncLoop()
+		s.startAudio()
+	}
+	if stopAudio {
+		s.endStream()
 	}
 	return s.maybeSendState()
 }
@@ -705,4 +735,114 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "..."
+}
+
+// startAudio makes the audio player of the session and runs it until the
+// session ends.
+func (s *sendspinSession) startAudio() {
+	s.audio = newPCMPlayer(s.p.log, s.p.openSink, s.micros, s.toLocal, s.p.outputLeadUS)
+	go s.audio.Run(s.ctx)
+}
+
+// toLocal converts a server timestamp to our clock with the time filter.
+func (s *sendspinSession) toLocal(server int64) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.filter.ClientTime(server)
+}
+
+// supportedFormats are the formats the player lists in client/hello.
+var supportedFormats = []playerFormat{
+	{Codec: "pcm", Channels: 2, SampleRate: 48000, BitDepth: 16},
+	{Codec: "pcm", Channels: 2, SampleRate: 44100, BitDepth: 16},
+}
+
+func rolesInclude(roles []string, role string) bool {
+	return roles == nil || contains(roles, role)
+}
+
+func (s *sendspinSession) onStreamStart(payload json.RawMessage) error {
+	var st struct {
+		Player *playerFormat `json:"player"`
+	}
+	if err := json.Unmarshal(payload, &st); err != nil {
+		return fmt.Errorf("stream/start: %w", err)
+	}
+	if st.Player == nil {
+		return nil // a stream of another role
+	}
+	s.mu.Lock()
+	playback := s.playback && s.playerRole
+	s.mu.Unlock()
+	if !playback {
+		return nil // the player object is ignored without the playback activity
+	}
+	if !slices.Contains(supportedFormats, *st.Player) {
+		return fmt.Errorf("stream/start with a format the player did not offer: %+v", *st.Player)
+	}
+	s.mu.Lock()
+	s.format = pcmFormat{rate: st.Player.SampleRate, channels: st.Player.Channels, bits: st.Player.BitDepth}
+	s.streamActive = true
+	s.mu.Unlock()
+	s.p.log.Printf("sendspin: stream starts, %d Hz, %d channels, %d bit", st.Player.SampleRate, st.Player.Channels, st.Player.BitDepth)
+	return nil
+}
+
+func (s *sendspinSession) onStreamClear(payload json.RawMessage) error {
+	var c struct {
+		Roles         []string `json:"roles"`
+		FromTimestamp *int64   `json:"from_timestamp"`
+	}
+	if err := json.Unmarshal(payload, &c); err != nil {
+		return fmt.Errorf("stream/clear: %w", err)
+	}
+	if s.audio == nil || !rolesInclude(c.Roles, "player") {
+		return nil
+	}
+	if c.FromTimestamp != nil {
+		s.audio.ClearFrom(*c.FromTimestamp)
+	} else {
+		s.audio.Clear()
+	}
+	return nil
+}
+
+func (s *sendspinSession) onStreamEnd(payload json.RawMessage) error {
+	var e struct {
+		Roles []string `json:"roles"`
+	}
+	if err := json.Unmarshal(payload, &e); err != nil {
+		return fmt.Errorf("stream/end: %w", err)
+	}
+	if rolesInclude(e.Roles, "player") {
+		s.endStream()
+	}
+	return nil
+}
+
+// endStream stops the output and ignores audio until the next stream/start.
+func (s *sendspinSession) endStream() {
+	s.mu.Lock()
+	s.streamActive = false
+	s.mu.Unlock()
+	if s.audio != nil {
+		s.audio.Clear()
+	}
+	s.p.log.Printf("sendspin: stream ended")
+}
+
+// onAudio queues an audio chunk: type 4, the server time of its first frame
+// (int64), the send-ahead (uint32) and the audio.
+func (s *sendspinSession) onAudio(plain []byte) error {
+	if len(plain) < 13 {
+		return fmt.Errorf("an audio chunk of %d bytes is shorter than its header", len(plain))
+	}
+	s.mu.Lock()
+	active, format := s.streamActive && s.playback, s.format
+	s.mu.Unlock()
+	if !active || s.audio == nil {
+		return nil // audio outside a stream, or without playback, is discarded
+	}
+	s.audio.Push(audioChunk{timestamp: int64(binary.BigEndian.Uint64(plain[1:9])), data: plain[13:], format: format})
+	return nil
 }

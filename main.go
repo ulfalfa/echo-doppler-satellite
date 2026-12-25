@@ -15,10 +15,12 @@ import (
 )
 
 const (
-	version            = "0.3.0"
-	maxActiveWakeWords = 2 // the two wake word selects of Home Assistant
-	sensorInterval     = 30 * time.Second
-	deviceInterval     = time.Second
+	sinkLatencyMS        = 200     // buffer of the paplay stream
+	sendspinOutputLeadUS = 800_000 // from writing a frame to hearing it: the sink of the Echo adds about 630 ms
+	version              = "0.4.0"
+	maxActiveWakeWords   = 2 // the two wake word selects of Home Assistant
+	sensorInterval       = 30 * time.Second
+	deviceInterval       = time.Second
 )
 
 func main() {
@@ -134,7 +136,8 @@ func main() {
 		if err != nil {
 			logger.Fatalf("sendspin: %v", err)
 		}
-		player := &sendspinPlayer{log: logger, identity: identity, cfg: cfg, plat: plat, store: store, unpairedAccess: *sendspinUnpaired}
+		player := &sendspinPlayer{log: logger, identity: identity, cfg: cfg, plat: plat, store: store, unpairedAccess: *sendspinUnpaired,
+			openSink: openPaplay(*pulse, sinkLatencyMS), outputLeadUS: sendspinOutputLeadUS}
 		go func() { errc <- player.serve(ln) }()
 	}
 	go func() { errc <- sat.serve(apiLn) }()
