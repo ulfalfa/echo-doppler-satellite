@@ -77,6 +77,9 @@ func TestRestoreStateAppliesSettings(t *testing.T) {
 	plat := &fakePlatform{volume: 100}
 	hub := newHubForTest()
 	restoreState(persistedState{MicMuted: true, WakeCutoff: &cutoff, Volume: &volume}, plat, hub, discardLogger())
+	if calls := plat.micMuteCalls(); len(calls) != 1 || !calls[0] {
+		t.Errorf("DSP mute calls = %v, want [true]", calls)
+	}
 	if !hub.Muted() || hub.Cutoff() != 0.93 || len(plat.volumeSet) != 1 || plat.volumeSet[0] != 35 {
 		t.Errorf("muted=%v cutoff=%v volume set=%v", hub.Muted(), hub.Cutoff(), plat.volumeSet)
 	}

@@ -102,6 +102,9 @@ func (s *satellite) remember(change func(*persistedState)) {
 func restoreState(st persistedState, plat platform, mic *micHub, logger *log.Logger) {
 	if st.MicMuted {
 		mic.SetMuted(true)
+		if err := plat.SetMicMute(true); err != nil {
+			logger.Printf("state: microphone not muted in the DSP, only in echosat: %v", err)
+		}
 		logger.Printf("state: microphone stays muted")
 	}
 	if st.WakeCutoff != nil {

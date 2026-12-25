@@ -29,6 +29,8 @@ type platform interface {
 	LEDPatterns() ([]string, error)
 	// LED returns the pattern currently shown.
 	LED() (string, error)
+	// SetMicMute mutes or unmutes the microphones in the DSP.
+	SetMicMute(muted bool) error
 	// MuteButton reports whether the mute button on the device is active.
 	MuteButton() (bool, error)
 	// Volume returns the playback volume in percent.
@@ -234,6 +236,16 @@ func detached(script string) error {
 		return fmt.Errorf("start %q: %w: %s", script, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// SetMicMute drives the DSP's microphone mute, which also releases a mute
+// started by the button on the device (its LED stays as it is).
+func (p echoPlatform) SetMicMute(muted bool) error {
+	v := "0"
+	if muted {
+		v = "1"
+	}
+	return lipcSet("com.doppler.audio", "DSP_mics_mute", v)
 }
 
 func (p echoPlatform) MuteButton() (bool, error) {

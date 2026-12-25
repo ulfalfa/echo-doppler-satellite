@@ -36,6 +36,9 @@ func TestButtonPressMutesAndReleaseUnmutes(t *testing.T) {
 	if nextState(t, ha, msgSwitchState).boolean(2) || sat.mic.Muted() {
 		t.Error("releasing the button must unmute and report the switch as off")
 	}
+	if calls := plat.micMuteCalls(); len(calls) != 2 || !calls[0] || calls[1] {
+		t.Errorf("DSP mute calls = %v, want [true false]", calls)
+	}
 	if st, _ := loadState(sat.store.path); st.MicMuted {
 		t.Error("the unmuted state must be saved")
 	}
@@ -59,26 +62,34 @@ func TestButtonReleaseOverridesSoftwareMute(t *testing.T) {
 	}
 }
 
-func TestSoftwareCannotReleaseTheButton(t *testing.T) {
+func TestHomeAssistantCanUnmuteWhileButtonIsActive(t *testing.T) {
 	plat := &fakePlatform{buttonMuted: true}
 	sat := newSatelliteForTest(t, plat)
 	ha := connectHA(t, sat)
 	startMuteWatcher(t, sat)
-	waitFor(t, "button state to be read", func() bool { return sat.mic.ButtonMuted() })
+	waitFor(t, "microphone to be muted", func() bool { return sat.mic.Muted() })
 	subscribeAndReadStates(t, sat, ha)
 
 	ha.send(msgSwitchCommand, switchCommand(micMuteEntityKey, false))
-	if !nextState(t, ha, msgSwitchState).boolean(2) || !sat.mic.Muted() {
-		t.Error("the switch must stay on while the button is active")
+	if nextState(t, ha, msgSwitchState).boolean(2) || sat.mic.Muted() {
+		t.Error("the switch must turn off although the button is active")
+	}
+	calls := plat.micMuteCalls()
+	if len(calls) == 0 || calls[len(calls)-1] {
+		t.Errorf("DSP mute calls = %v, want the last one to release the mute", calls)
 	}
 }
 
 func TestButtonActiveAtStartupMutes(t *testing.T) {
-	sat := newSatelliteForTest(t, &fakePlatform{buttonMuted: true})
+	plat := &fakePlatform{buttonMuted: true}
+	sat := newSatelliteForTest(t, plat)
 	startMuteWatcher(t, sat)
 	waitFor(t, "microphone to be muted", func() bool { return sat.mic.Muted() })
 	if st, _ := loadState(sat.store.path); st.MicMuted {
 		t.Error("a button that was already active at startup must not be saved as a software mute")
+	}
+	if calls := plat.micMuteCalls(); len(calls) != 1 || !calls[0] {
+		t.Errorf("DSP mute calls = %v, want [true]", calls)
 	}
 }
 

@@ -37,13 +37,9 @@ func (s *satellite) buildEntities() []entity {
 			entityMeta: entityMeta{key: micMuteEntityKey, objectID: "mic_mute", name: "Mic Mute", icon: "mdi:microphone-off"},
 			get:        s.mic.Muted,
 			set: func(mute bool) error {
-				s.mic.SetMuted(mute)
 				s.remember(func(st *persistedState) { st.MicMuted = mute })
 				s.log.Printf("microphone muted: %v", mute)
-				if !mute && s.mic.ButtonMuted() {
-					s.log.Printf("microphone stays muted: the mute button on the device is active")
-				}
-				return nil
+				return s.setMicMute(mute)
 			},
 		},
 		numberEntity{
@@ -140,29 +136,36 @@ func pollChanges[T comparable](ctx context.Context, interval time.Duration, logg
 	}
 }
 
-// watchMuteButton follows the mute button on the device. Pressing it is
-// treated like switching the entity: it overrides what Home Assistant set.
-// Software cannot release the button, so while it is active the entity stays on.
+// setMicMute blocks or releases the microphone in the hub and in the DSP.
+// The hub is switched first, so muting works even if the DSP call fails.
+func (s *satellite) setMicMute(mute bool) error {
+	s.mic.SetMuted(mute)
+	return s.plat.SetMicMute(mute)
+}
+
+// watchMuteButton follows the mute button on the device. Pressing or
+// releasing it sets the entity to match, like switching it in Home Assistant.
 func (s *satellite) watchMuteButton(ctx context.Context, interval time.Duration) {
 	pollChanges(ctx, interval, s.log, "mute button", s.plat.MuteButton, func(muted, first bool) {
 		s.muteButtonChanged(muted, !first)
 	})
 }
 
-// muteButtonChanged applies a new button state; after the first reading a
-// change is a press or release and also sets the software mute to match.
+// muteButtonChanged applies a new button state. A button that is already
+// active at startup mutes without being saved; later changes are saved.
 func (s *satellite) muteButtonChanged(muted, pressed bool) {
-	s.mic.SetButtonMuted(muted)
-	if pressed {
-		s.mic.SetMuted(muted)
-		s.remember(func(st *persistedState) { st.MicMuted = muted })
-		s.log.Printf("mute button: microphone muted: %v", muted)
-	} else if muted {
-		s.log.Printf("mute button is active at startup: microphone muted")
-	}
-	// the first reading of a released button changes nothing to report
+	// a released button at startup changes nothing to report
 	if !pressed && !muted {
 		return
+	}
+	if err := s.setMicMute(muted); err != nil {
+		s.log.Printf("mute button: microphone not muted in the DSP: %v", err)
+	}
+	if pressed {
+		s.remember(func(st *persistedState) { st.MicMuted = muted })
+		s.log.Printf("mute button: microphone muted: %v", muted)
+	} else {
+		s.log.Printf("mute button is active at startup: microphone muted")
 	}
 	if e := s.entityByKey(micMuteEntityKey); e != nil {
 		s.publish(e)

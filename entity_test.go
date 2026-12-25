@@ -167,7 +167,8 @@ func TestInvalidCommandsAreIgnored(t *testing.T) {
 }
 
 func TestMicMuteSwitch(t *testing.T) {
-	sat := newSatelliteForTest(t, &fakePlatform{})
+	plat := &fakePlatform{}
+	sat := newSatelliteForTest(t, plat)
 	ha := connectHA(t, sat)
 	subscribeAndReadStates(t, sat, ha)
 
@@ -178,6 +179,9 @@ func TestMicMuteSwitch(t *testing.T) {
 	ha.send(msgSwitchCommand, switchCommand(micMuteEntityKey, false))
 	if nextState(t, ha, msgSwitchState).boolean(2) || sat.mic.Muted() {
 		t.Error("microphone should be unmuted again")
+	}
+	if calls := plat.micMuteCalls(); len(calls) != 2 || !calls[0] || calls[1] {
+		t.Errorf("DSP mute calls = %v, want [true false]", calls)
 	}
 }
 

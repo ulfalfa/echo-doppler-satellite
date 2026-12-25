@@ -29,6 +29,7 @@ type fakePlatform struct {
 	restartedDevice int
 	buttonMuted     bool
 	buttonErr       error
+	micMute         []bool
 }
 
 func (p *fakePlatform) SetLED(pattern string) error {
@@ -230,4 +231,17 @@ func (p *fakePlatform) pressMuteButton(muted bool) {
 	p.mu.Lock()
 	p.buttonMuted = muted
 	p.mu.Unlock()
+}
+
+func (p *fakePlatform) SetMicMute(muted bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.micMute = append(p.micMute, muted)
+	return nil
+}
+
+func (p *fakePlatform) micMuteCalls() []bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]bool(nil), p.micMute...)
 }

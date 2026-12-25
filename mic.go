@@ -28,7 +28,6 @@ type micHub struct {
 	detector      chan []byte
 	cutoffChanged chan struct{}
 	softMuted     atomic.Bool // set from Home Assistant or by a button press
-	buttonMuted   atomic.Bool // the mute button on the device is active
 
 	mu     sync.Mutex
 	subs   map[*micSub]struct{}
@@ -49,14 +48,7 @@ func newMicHub(logger *log.Logger, cutoff float64) *micHub {
 // voice session receives anything while muted.
 func (h *micHub) SetMuted(muted bool) { h.softMuted.Store(muted) }
 
-// SetButtonMuted records the state of the mute button on the device. It
-// cannot be changed from software, so it only adds to what SetMuted does.
-func (h *micHub) SetButtonMuted(muted bool) { h.buttonMuted.Store(muted) }
-
-func (h *micHub) ButtonMuted() bool { return h.buttonMuted.Load() }
-
-// Muted reports whether audio is blocked, by software or by the button.
-func (h *micHub) Muted() bool { return h.softMuted.Load() || h.buttonMuted.Load() }
+func (h *micHub) Muted() bool { return h.softMuted.Load() }
 
 // SetCutoff changes the detection threshold. The detector reads it at
 // start, so it is restarted.
