@@ -2,16 +2,18 @@
 #
 # Voice satellite for Home Assistant: microphone FIFO -> echosat (ESPHome API),
 # which runs one microWakeWord detector per active wake word as child processes.
+# echosat-supervise starts echosat again when it ends. The log is in
+# /var/lib/echosat (echosat.log, rotated; crash.log with panics and restarts).
 #
-
-LOG=/tmp/echosat.log
 
 # Sanity checks
 test -x /usr/local/bin/echosat || exit 0
 test -x /usr/local/bin/mww-detect || exit 0
+test -x /usr/local/bin/echosat-supervise || exit 0
 
 start() {
 	printf "Starting echosat: "
+	mkdir -p /var/lib/echosat # settings, pairing keys and logs
 	# /var/run is not cleared at boot: drop pidfiles of a previous run
 	rm -f /var/run/echosat.pid /var/run/echosat-mic.pid
 	# /tmp/spy is a FIFO created by S30misto; the writer blocks until echosat reads
@@ -21,7 +23,7 @@ start() {
 		|| { echo "FAIL"; return 1; }
 	start-stop-daemon --start --quiet --background --make-pidfile \
 		--pidfile /var/run/echosat.pid \
-		--startas /bin/sh -- -c "exec /usr/local/bin/echosat -detector /usr/local/bin/mww-detect -wake-word-dir /usr/local/share/mww -default-wake-words hey_jarvis -state /var/lib/echosat/state.json -sendspin :8928 >> $LOG 2>&1" \
+		--startas /bin/sh -- -c "exec /usr/local/bin/echosat-supervise -detector /usr/local/bin/mww-detect -wake-word-dir /usr/local/share/mww -default-wake-words hey_jarvis -state /var/lib/echosat/state.json -sendspin :8928 -log-file /var/lib/echosat/echosat.log" \
 		&& echo "OK" || echo "FAIL"
 }
 
@@ -41,12 +43,13 @@ restore_ledd() {
 
 stop() {
 	printf "Stopping echosat: "
-	# echosat stops its detector child itself
+	# the supervisor first, or it would start echosat again; echosat stops its detector child itself
 	for name in "" mic; do
 		pidfile=/var/run/echosat${name:+-$name}.pid
 		start-stop-daemon --stop --quiet --pidfile $pidfile
 		rm -f $pidfile
 	done
+	killall echosat 2>/dev/null
 	killall mww-detect porcupine_send_shm 2>/dev/null
 	restore_ledd
 	echo "OK"

@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -21,6 +22,7 @@ const (
 	maxActiveWakeWords   = 2 // the two wake word selects of Home Assistant
 	sensorInterval       = 30 * time.Second
 	deviceInterval       = time.Second
+	logFileMax           = 256 << 10 // per log file; with the old one the history is twice this
 )
 
 func main() {
@@ -44,6 +46,7 @@ func main() {
 	defaultWakeWords := flag.String("default-wake-words", "", "comma separated ids of the wake words that are active until Home Assistant chooses others")
 	buttonDevice := flag.String("button-device", "/dev/input/event0", "input device of the action button; empty disables it")
 	statePath := flag.String("state", "", "file that keeps microphone mute, wake word cutoff and volume across restarts")
+	logPath := flag.String("log-file", "", "log file that is rotated when it is full; empty logs to standard error")
 	flag.Parse()
 	if *printToken {
 		if err := showPairingToken(*sendspinKey, *sendspinStorePath); err != nil {
@@ -58,7 +61,15 @@ func main() {
 		log.Fatal("flags -detector, -wake-word-dir and -default-wake-words are required")
 	}
 
-	logger := log.New(os.Stderr, "echosat ", log.LstdFlags)
+	var logOut io.Writer = os.Stderr
+	if *logPath != "" {
+		rl, err := openRotatingLog(*logPath, logFileMax)
+		if err != nil {
+			log.Fatalf("%v: check the directory of -log-file", err)
+		}
+		logOut = rl
+	}
+	logger := log.New(logOut, "echosat ", log.LstdFlags)
 	mac, err := macAddress(*iface)
 	if err != nil {
 		logger.Fatalf("mac address: %v", err)
