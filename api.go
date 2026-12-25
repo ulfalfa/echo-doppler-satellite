@@ -95,9 +95,13 @@ type satellite struct {
 	ring      *ringDriver
 	light     *lightController
 	session   *ringClaim // what a voice session shows on the ring
-	store     *stateStore
-	entities  []entity
-	log       *log.Logger
+
+	// onVolume and musicLevel connect the satellite to a music player, if any.
+	onVolume   func(volume int)
+	musicLevel func(level float64)
+	store      *stateStore
+	entities   []entity
+	log        *log.Logger
 
 	mu       sync.Mutex
 	active   *clientConn              // subscribed client, nil when none

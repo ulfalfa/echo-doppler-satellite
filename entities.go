@@ -262,6 +262,9 @@ func (s *satellite) watchVolume(ctx context.Context, interval time.Duration) {
 		}
 		s.remember(func(st *persistedState) { st.Volume = &volume })
 		s.log.Printf("volume changed on the device: %d", volume)
+		if s.onVolume != nil {
+			s.onVolume(volume)
+		}
 		if e := s.entityByKey(volumeEntityKey); e != nil {
 			s.publish(e)
 		}

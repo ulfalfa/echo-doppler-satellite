@@ -42,6 +42,83 @@ type sendspinPlayer struct {
 	// takes from being written to being heard.
 	openSink     sinkOpener
 	outputLeadUS int64
+
+	mu       sync.Mutex
+	sessions map[*sendspinSession]struct{}
+	muted    bool    // the player's mute, which outlives a connection
+	quiet    float64 // how much the music is turned down for speech: 0 not, 1 fully
+}
+
+func (p *sendspinPlayer) addSession(s *sendspinSession) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sessions == nil {
+		p.sessions = map[*sendspinSession]struct{}{}
+	}
+	p.sessions[s] = struct{}{}
+}
+
+func (p *sendspinPlayer) removeSession(s *sendspinSession) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.sessions, s)
+}
+
+func (p *sendspinPlayer) activeSessions() []*sendspinSession {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]*sendspinSession, 0, len(p.sessions))
+	for s := range p.sessions {
+		out = append(out, s)
+	}
+	return out
+}
+
+// volumeChanged tells every server about a new device volume, whether the ring,
+// Home Assistant or a server made it.
+func (p *sendspinPlayer) volumeChanged(int) {
+	for _, s := range p.activeSessions() {
+		if err := s.sendPlayerState(); err != nil {
+			p.log.Printf("sendspin: %v", err)
+		}
+	}
+}
+
+// setMuted mutes or unmutes the music for all connections.
+func (p *sendspinPlayer) setMuted(muted bool) {
+	p.mu.Lock()
+	p.muted = muted
+	p.mu.Unlock()
+	for _, s := range p.activeSessions() {
+		if s.audio != nil {
+			s.audio.SetMuted(muted)
+		}
+	}
+}
+
+func (p *sendspinPlayer) isMuted() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.muted
+}
+
+// SetMusicLevel turns the music down (level 0 is silent, 1 is full) while the
+// device speaks.
+func (p *sendspinPlayer) SetMusicLevel(level float64) {
+	p.mu.Lock()
+	p.quiet = 1 - min(1, max(0, level))
+	p.mu.Unlock()
+	for _, s := range p.activeSessions() {
+		if s.audio != nil {
+			s.audio.SetDuck(level)
+		}
+	}
+}
+
+func (p *sendspinPlayer) musicLevel() float64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return 1 - p.quiet
 }
 
 // loadIdentity reads the client's static key, or makes a new one: the public
@@ -126,6 +203,8 @@ func (p *sendspinPlayer) handle(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := &sendspinSession{p: p, ws: ws, ctx: ctx, start: time.Now(), filter: newTimeFilter(), timeReplies: make(chan timeReply, 4)}
+	p.addSession(s)
+	defer p.removeSession(s)
 	if err := s.handshake(); err != nil {
 		p.log.Printf("sendspin: %v", err)
 		return
@@ -179,6 +258,7 @@ type sendspinSession struct {
 	audio        *pcmPlayer
 	streamActive bool
 	format       pcmFormat
+	lastVolume   int // the volume the server was told last
 }
 
 type timeReply struct {
@@ -421,6 +501,8 @@ func (s *sendspinSession) dispatch(msg sendspinMessage, received int64) error {
 		s.pendingLT = nil
 	case "server/unpair":
 		return s.onUnpair()
+	case "server/command":
+		return s.onCommand(msg.Payload)
 	case "stream/start":
 		return s.onStreamStart(msg.Payload)
 	case "stream/clear":
@@ -696,6 +778,43 @@ func (s *sendspinSession) awaitTimeReply(t1 int64) (timeReply, bool) {
 	}
 }
 
+// supportedCommands are the commands a server may send. Setting the output
+// delay is for paired servers only.
+func (s *sendspinSession) supportedCommands() []string {
+	commands := []string{"volume", "mute"}
+	if s.matched == pskCategoryLongTerm {
+		commands = append(commands, "set_output_delay")
+	}
+	return commands
+}
+
+// playerState is the full state of the player object of client/state.
+func (s *sendspinSession) playerState() map[string]any {
+	player := map[string]any{
+		"output_delay_ms":       s.p.store.OutputDelayMS(),
+		"required_lead_time_ms": playerLeadTimeMS,
+		"min_buffer_ms":         playerMinBufferMS,
+		"supported_commands":    s.supportedCommands(),
+		"muted":                 s.p.isMuted(),
+	}
+	if v, err := s.p.plat.Volume(); err == nil {
+		player["volume"] = v
+		s.lastVolume = v
+	}
+	return player
+}
+
+// sendPlayerState reports the player's state, once the first one went out.
+func (s *sendspinSession) sendPlayerState() error {
+	s.mu.Lock()
+	sent := s.stateSent
+	s.mu.Unlock()
+	if !sent {
+		return nil
+	}
+	return s.sendJSON("client/state", map[string]any{"available": true, "player": s.playerState()})
+}
+
 // maybeSendState sends the first client/state once the player role is active
 // and the clock filter has a measurement: the specification requires both.
 func (s *sendspinSession) maybeSendState() error {
@@ -708,39 +827,59 @@ func (s *sendspinSession) maybeSendState() error {
 	if !ready {
 		return nil
 	}
-	player := map[string]any{
-		"output_delay_ms":       0,
-		"required_lead_time_ms": playerLeadTimeMS,
-		"min_buffer_ms":         playerMinBufferMS,
-		"supported_commands":    []string{},
-	}
-	if v, err := s.p.plat.Volume(); err == nil {
-		player["volume"] = v
-		player["muted"] = false
-	}
 	s.p.log.Printf("sendspin: sending the first client/state")
-	return s.sendJSON("client/state", map[string]any{"available": true, "player": player})
+	return s.sendJSON("client/state", map[string]any{"available": true, "player": s.playerState()})
 }
 
-func mustJSON(v any) json.RawMessage {
-	b, err := json.Marshal(v)
-	if err != nil {
-		panic(fmt.Sprintf("encode %T: %v", v, err)) // only called with plain maps
+// onCommand carries out a command of the server: volume, mute or the output delay.
+func (s *sendspinSession) onCommand(payload json.RawMessage) error {
+	var c struct {
+		Player *struct {
+			Command       string `json:"command"`
+			Volume        *int   `json:"volume"`
+			Mute          *bool  `json:"mute"`
+			OutputDelayMS *int   `json:"output_delay_ms"`
+		} `json:"player"`
 	}
-	return b
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
+	if err := json.Unmarshal(payload, &c); err != nil {
+		return fmt.Errorf("server/command: %w", err)
 	}
-	return s[:n] + "..."
+	s.mu.Lock()
+	sent := s.stateSent
+	s.mu.Unlock()
+	if c.Player == nil || !sent || !contains(s.supportedCommands(), c.Player.Command) {
+		s.p.log.Printf("sendspin: command ignored: %s", truncate(string(payload), 200))
+		return nil
+	}
+	cmd := c.Player
+	switch {
+	case cmd.Command == "volume" && cmd.Volume != nil:
+		if err := s.p.plat.SetVolume(min(100, max(0, *cmd.Volume))); err != nil {
+			s.p.log.Printf("sendspin: set the volume: %v", err)
+		}
+	case cmd.Command == "mute" && cmd.Mute != nil:
+		s.p.setMuted(*cmd.Mute)
+	case cmd.Command == "set_output_delay" && cmd.OutputDelayMS != nil:
+		ms := min(5000, max(0, *cmd.OutputDelayMS))
+		if err := s.p.store.SetOutputDelayMS(ms); err != nil {
+			s.p.log.Printf("sendspin: keep the output delay: %v", err)
+		}
+		if s.audio != nil {
+			s.audio.SetOutputDelay(int64(ms) * 1000)
+		}
+	default:
+		return fmt.Errorf("server/command: %q without its value", cmd.Command)
+	}
+	return s.sendPlayerState()
 }
 
 // startAudio makes the audio player of the session and runs it until the
 // session ends.
 func (s *sendspinSession) startAudio() {
 	s.audio = newPCMPlayer(s.p.log, s.p.openSink, s.micros, s.toLocal, s.p.outputLeadUS)
+	s.audio.SetOutputDelay(int64(s.p.store.OutputDelayMS()) * 1000)
+	s.audio.SetMuted(s.p.isMuted())
+	s.audio.SetDuck(s.p.musicLevel())
 	go s.audio.Run(s.ctx)
 }
 
@@ -845,4 +984,19 @@ func (s *sendspinSession) onAudio(plain []byte) error {
 	}
 	s.audio.Push(audioChunk{timestamp: int64(binary.BigEndian.Uint64(plain[1:9])), data: plain[13:], format: format})
 	return nil
+}
+
+func mustJSON(v any) json.RawMessage {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(fmt.Sprintf("encode %T: %v", v, err)) // only called with plain maps and structs
+	}
+	return b
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
 }

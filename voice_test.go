@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -319,5 +321,33 @@ func TestEventsBeforeRunStartAreIgnored(t *testing.T) {
 	ha.send(msgVoiceEvent, eventFrame(evRunEnd))
 	if err := result(t, done); err != nil {
 		t.Errorf("session: %v", err)
+	}
+}
+
+func TestSpeechTurnsTheMusicDownAndUpAgain(t *testing.T) {
+	plat := &fakePlatform{}
+	sat := newSatelliteForTest(t, plat)
+	var mu sync.Mutex
+	var levels []float64
+	sat.musicLevel = func(l float64) {
+		mu.Lock()
+		levels = append(levels, l)
+		mu.Unlock()
+	}
+	ha := connectHA(t, sat)
+	done := startVoice(t, sat, ha, io.NopCloser(bytes.NewReader(make([]byte, 64))))
+	acceptStart(t, ha, "jarvis")
+	readAudio(t, ha)
+	ha.send(msgVoiceEvent, eventFrame(evRunStart))
+	ha.send(msgVoiceEvent, eventFrame(evTTSEnd, "url", "http://x/y.mp3"))
+	ha.expect(msgVoiceAnnounceFinished)
+	ha.send(msgVoiceEvent, eventFrame(evRunEnd))
+	if err := result(t, done); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []float64{duckListening, 0, 1}; !reflect.DeepEqual(levels, want) {
+		t.Errorf("music levels = %v, want %v: lower while listening, silent while speaking, full again after", levels, want)
 	}
 }

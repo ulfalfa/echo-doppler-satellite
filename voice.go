@@ -285,6 +285,8 @@ func (s *satellite) runVoice(audio io.ReadCloser, phrase string) error {
 	// registered first, so that it runs last: a session that waits for this
 	// one starts only when everything here is cleaned up
 	defer s.finishVoice(active)
+	s.setMusicLevel(duckListening)
+	defer s.setMusicLevel(1)
 	sess, err := c.beginSession()
 	if err != nil {
 		return err
@@ -401,6 +403,7 @@ func (s *satellite) handleEvent(ctx context.Context, c *clientConn, active *acti
 // speak plays the given URLs and tells Home Assistant when it is finished.
 // An interrupted answer is not reported: the new session replaces it.
 func (s *satellite) speak(parent context.Context, c *clientConn, urls ...string) {
+	s.setMusicLevel(0)
 	resume := s.plat.PauseMusic()
 	defer resume()
 	ctx, cancel := context.WithTimeout(parent, announceTimeout)
@@ -417,5 +420,15 @@ func (s *satellite) speak(parent context.Context, c *clientConn, urls ...string)
 	}
 	if err := c.sendAnnounceFinished(success); err != nil {
 		s.log.Printf("voice: report playback end: %v", err)
+	}
+}
+
+// duckListening is how loud the music stays while the device listens.
+const duckListening = 0.25
+
+// setMusicLevel turns the music of a connected player up or down.
+func (s *satellite) setMusicLevel(level float64) {
+	if s.musicLevel != nil {
+		s.musicLevel(level)
 	}
 }

@@ -34,6 +34,9 @@ type pairingRecord struct {
 type storedPairing struct {
 	PairingPSK string          `json:"pairing_psk"`
 	Records    []pairingRecord `json:"records"`
+	// OutputDelayMS is how much later than assumed the sound leaves the
+	// Echo; the operator sets it to line it up with other players.
+	OutputDelayMS int `json:"output_delay_ms,omitempty"`
 }
 
 type sendspinStore struct {
@@ -183,4 +186,17 @@ func parsePairingToken(token string) (clientKey, pairingPSK []byte, err error) {
 		return nil, nil, errors.New("pairing token: too short")
 	}
 	return raw[:32], raw[32:64], nil
+}
+
+func (st *sendspinStore) OutputDelayMS() int {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.data.OutputDelayMS
+}
+
+func (st *sendspinStore) SetOutputDelayMS(ms int) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.data.OutputDelayMS = ms
+	return st.saveLocked()
 }

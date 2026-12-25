@@ -138,6 +138,8 @@ func main() {
 		}
 		player := &sendspinPlayer{log: logger, identity: identity, cfg: cfg, plat: plat, store: store, unpairedAccess: *sendspinUnpaired,
 			openSink: openPaplay(*pulse, sinkLatencyMS), outputLeadUS: sendspinOutputLeadUS}
+		sat.onVolume = player.volumeChanged
+		sat.musicLevel = player.SetMusicLevel
 		go func() { errc <- player.serve(ln) }()
 	}
 	go func() { errc <- sat.serve(apiLn) }()

@@ -60,6 +60,8 @@ type pcmPlayer struct {
 
 	mu      sync.Mutex
 	delayUS int64 // output delay: the output path takes this much longer than the lead says
+	muted   bool
+	duck    float64 // 1 plays at full level, less is quieter, 0 is silent
 	queue   []audioChunk
 	gen     uint64 // changes when queued and played audio is thrown away
 	sink    pcmSink
@@ -67,12 +69,43 @@ type pcmPlayer struct {
 
 	// owned by the goroutine of Run
 	sinkFormat pcmFormat
-	firstPlay  int64 // our clock when the first frame written is heard
-	frames     int64 // frames written to the sink since
+	firstPlay  int64   // our clock when the first frame written is heard
+	frames     int64   // frames written to the sink since
+	gain       float64 // the level the last frame written was played at
 }
 
 func newPCMPlayer(logger *log.Logger, open sinkOpener, now func() int64, toLocal func(int64) int64, leadUS int64) *pcmPlayer {
-	return &pcmPlayer{log: logger, open: open, now: now, toLocal: toLocal, leadUS: leadUS, wake: make(chan struct{}, 1)}
+	return &pcmPlayer{log: logger, open: open, now: now, toLocal: toLocal, leadUS: leadUS, duck: 1, wake: make(chan struct{}, 1)}
+}
+
+// SetMuted silences the audio without stopping it, so it goes on in time.
+func (p *pcmPlayer) SetMuted(muted bool) {
+	p.mu.Lock()
+	p.muted = muted
+	p.mu.Unlock()
+}
+
+func (p *pcmPlayer) Muted() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.muted
+}
+
+// SetDuck lowers the audio to a level between 0 (silent) and 1 (full), for
+// example while the device is talking.
+func (p *pcmPlayer) SetDuck(level float64) {
+	p.mu.Lock()
+	p.duck = min(1, max(0, level))
+	p.mu.Unlock()
+}
+
+func (p *pcmPlayer) targetGain() float64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.muted {
+		return 0
+	}
+	return p.duck
 }
 
 // SetOutputDelay tells the player how much later than assumed the sound leaves
@@ -286,7 +319,7 @@ func (p *pcmPlayer) start(ctx context.Context, f pcmFormat, data []byte, heard i
 	}
 	p.sink, p.sinkFormat = sink, f
 	p.mu.Unlock()
-	p.firstPlay, p.frames = heard, 0
+	p.firstPlay, p.frames, p.gain = heard, 0, p.targetGain()
 	p.write(data, f, gen)
 }
 
@@ -300,6 +333,7 @@ func (p *pcmPlayer) write(data []byte, f pcmFormat, gen uint64) {
 	if sink == nil {
 		return
 	}
+	data = p.applyGain(data, f)
 	if _, err := sink.Write(data); err != nil {
 		if p.generation() == gen {
 			p.log.Printf("audio: %v", err)
@@ -309,16 +343,40 @@ func (p *pcmPlayer) write(data []byte, f pcmFormat, gen uint64) {
 	p.frames += int64(len(data) / f.frameBytes())
 }
 
-// paplaySink plays through the PulseAudio daemon of the Echo.
-type paplaySink struct {
-	cmd   *exec.Cmd
-	stdin io.WriteCloser
+// applyGain scales 16-bit samples towards the target level, in a ramp over
+// the chunk so that a change does not click. The level stays as it was when
+// nothing changes.
+func (p *pcmPlayer) applyGain(data []byte, f pcmFormat) []byte {
+	target := p.targetGain()
+	from := p.gain
+	p.gain = target
+	if from == 1 && target == 1 || f.bits != 16 {
+		return data
+	}
+	frames := len(data) / f.frameBytes()
+	out := make([]byte, len(data))
+	for i := 0; i < frames; i++ {
+		g := from + (target-from)*float64(i+1)/float64(frames)
+		for c := 0; c < f.channels; c++ {
+			at := (i*f.channels + c) * 2
+			v := int16(uint16(data[at]) | uint16(data[at+1])<<8)
+			scaled := uint16(int16(float64(v) * g))
+			out[at], out[at+1] = byte(scaled), byte(scaled>>8)
+		}
+	}
+	return out
 }
 
-func (s *paplaySink) Write(b []byte) (int, error) { return s.stdin.Write(b) }
+// paplaySink plays through the PulseAudio daemon of the Echo.
+type paplaySink struct {
+	cmd *exec.Cmd
+	in  *os.File // the write end of the pipe to paplay's stdin
+}
+
+func (s *paplaySink) Write(b []byte) (int, error) { return s.in.Write(b) }
 
 func (s *paplaySink) Close() error {
-	_ = s.stdin.Close()
+	_ = s.in.Close()
 	_ = s.cmd.Process.Kill()
 	go func() { _ = s.cmd.Wait() }()
 	return nil
@@ -330,18 +388,23 @@ func openPaplay(pulseServer string, latencyMS int) sinkOpener {
 		if f.bits != 16 {
 			return nil, fmt.Errorf("only 16 bit audio is supported, not %d", f.bits)
 		}
+		r, w, err := os.Pipe()
+		if err != nil {
+			return nil, fmt.Errorf("make the pipe to paplay: %w", err)
+		}
+		_ = shrinkPipe(w) // an optimisation: a failure only means more audio waits in the pipe
 		cmd := exec.Command("paplay", "--raw", "--format=s16le",
 			fmt.Sprintf("--rate=%d", f.rate), fmt.Sprintf("--channels=%d", f.channels),
 			fmt.Sprintf("--latency-msec=%d", latencyMS), "--process-time-msec=20",
 			"--client-name=echosat", "--stream-name=Sendspin")
 		cmd.Env = append(os.Environ(), "PULSE_SERVER="+pulseServer)
-		stdin, err := cmd.StdinPipe()
-		if err != nil {
-			return nil, fmt.Errorf("start paplay: %w", err)
-		}
+		cmd.Stdin = r
 		if err := cmd.Start(); err != nil {
+			r.Close()
+			w.Close()
 			return nil, fmt.Errorf("start paplay: %w", err)
 		}
-		return &paplaySink{cmd: cmd, stdin: stdin}, nil
+		r.Close() // paplay has its own copy
+		return &paplaySink{cmd: cmd, in: w}, nil
 	}
 }

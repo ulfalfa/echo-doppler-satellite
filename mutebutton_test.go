@@ -113,6 +113,8 @@ func TestVolumeRingChangesAreReportedAndSaved(t *testing.T) {
 	sat := newSatelliteForTest(t, plat)
 	ha := connectHA(t, sat)
 	subscribeAndReadStates(t, sat, ha)
+	reported := make(chan int, 4)
+	sat.onVolume = func(v int) { reported <- v }
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go sat.watchVolume(ctx, testPollInterval)
@@ -127,6 +129,14 @@ func TestVolumeRingChangesAreReportedAndSaved(t *testing.T) {
 	st, _ := loadState(sat.store.path)
 	if st.Volume == nil || *st.Volume != 45 {
 		t.Errorf("saved volume = %v, want 45", st.Volume)
+	}
+	select {
+	case v := <-reported:
+		if v != 45 {
+			t.Errorf("the music player was told %d, want 45", v)
+		}
+	case <-time.After(time.Second):
+		t.Error("the music player was not told about the new volume")
 	}
 }
 

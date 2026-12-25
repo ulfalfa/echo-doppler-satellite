@@ -323,3 +323,66 @@ func TestPlayerClosesTheOutputWhenItStops(t *testing.T) {
 		t.Error("the output must be closed when the player stops")
 	}
 }
+
+// sampleAt reads the left sample of frame n of 16-bit stereo audio.
+func sampleAt(b []byte, n int) int16 { return int16(uint16(b[n*4]) | uint16(b[n*4+1])<<8) }
+
+// loud makes n frames of a constant sample.
+func loud(n int, v int16) []byte {
+	b := make([]byte, 0, n*4)
+	for i := 0; i < n; i++ {
+		b = append(b, byte(v), byte(uint16(v)>>8), byte(v), byte(uint16(v)>>8))
+	}
+	return b
+}
+
+func TestMutedAudioIsSilenceInTime(t *testing.T) {
+	p, out, now := newTestPCMPlayer(t)
+	ts := now() + 60_000
+	p.pushAt(ts, loud(frames20ms, 10000))
+	waitFor(t, "audio at full level", func() bool { return out.last() != nil && len(out.last().written()) > 0 })
+	p.SetMuted(true)
+	p.pushAt(ts+20_000, loud(frames20ms, 10000))
+	p.pushAt(ts+40_000, loud(frames20ms, 10000))
+	waitFor(t, "the muted chunks", func() bool { return len(out.last().written()) >= 3*frames20ms*4-400 })
+	got := out.last().written()
+	if sampleAt(got, len(got)/4-1) != 0 {
+		t.Errorf("last sample = %d, want silence while muted", sampleAt(got, len(got)/4-1))
+	}
+	// the length is the same as unmuted audio would have: silence is not a gap
+	if len(got) < 3*frames20ms*4-400 || len(got) > 3*frames20ms*4 {
+		t.Errorf("%d bytes written", len(got))
+	}
+	p.SetMuted(false)
+	if p.Muted() {
+		t.Error("unmuting")
+	}
+}
+
+func TestDuckLowersTheLevelWithARamp(t *testing.T) {
+	p, out, now := newTestPCMPlayer(t)
+	ts := now() + 60_000
+	p.pushAt(ts, loud(frames20ms, 10000))
+	waitFor(t, "audio", func() bool { return out.last() != nil && len(out.last().written()) > 0 })
+	p.SetDuck(0.5)
+	p.pushAt(ts+20_000, loud(frames20ms, 10000))
+	p.pushAt(ts+40_000, loud(frames20ms, 10000))
+	waitFor(t, "the ducked chunks", func() bool { return len(out.last().written()) >= 3*frames20ms*4-400 })
+	got := out.last().written()
+	n := len(got) / 4
+	if last := sampleAt(got, n-1); last < 4900 || last > 5100 {
+		t.Errorf("ducked level = %d, want about 5000", last)
+	}
+	// the change happens over a chunk: a sample in the middle of the ramp is in between
+	mid := n - 2*frames20ms + frames20ms/2
+	if v := sampleAt(got, mid); v <= 5100 || v >= 9900 {
+		t.Errorf("a sample inside the ramp = %d, want between the levels", v)
+	}
+	p.SetDuck(7) // out of range stays at full level
+	p.mu.Lock()
+	d := p.duck
+	p.mu.Unlock()
+	if d != 1 {
+		t.Errorf("duck = %v, want it limited to 1", d)
+	}
+}

@@ -652,3 +652,153 @@ func TestATooShortAudioChunkClosesTheConnection(t *testing.T) {
 	f.sendBinary([]byte{binaryPlayerAudio, 1, 2, 3, 4})
 	f.expectClosed()
 }
+
+func playerCommand(command string, fields map[string]any) map[string]any {
+	p := map[string]any{"command": command}
+	for k, v := range fields {
+		p[k] = v
+	}
+	return map[string]any{"player": p}
+}
+
+func devicePlatform(p *sendspinPlayer) *fakePlatform { return p.plat.(*fakePlatform) }
+
+func TestVolumeCommandSetsTheDeviceVolumeAndIsReported(t *testing.T) {
+	p, srv, _ := newTestPlayerWithOutput(t, 40, true)
+	f := joinForPlayback(t, srv, []string{"playback"})
+	f.sendEncrypted("server/command", playerCommand("volume", map[string]any{"volume": 70}))
+	state := f.expect("client/state")
+	if got := state["player"].(map[string]any)["volume"]; got != float64(70) {
+		t.Errorf("reported volume = %v, want 70", got)
+	}
+	if calls := devicePlatform(p).volumeSet; len(calls) != 1 || calls[0] != 70 {
+		t.Errorf("device volume calls = %v, want [70]", calls)
+	}
+	f.sendEncrypted("server/command", playerCommand("volume", map[string]any{"volume": 250})) // out of range
+	f.expect("client/state")
+	if calls := devicePlatform(p).volumeSet; calls[len(calls)-1] != 100 {
+		t.Errorf("a volume above 100 must be limited, got %v", calls)
+	}
+}
+
+func TestMuteCommandMutesTheMusicAndOutlivesTheConnection(t *testing.T) {
+	p, srv, _ := newTestPlayerWithOutput(t, 40, true)
+	f := joinForPlayback(t, srv, []string{"playback"})
+	f.sendEncrypted("server/command", playerCommand("mute", map[string]any{"mute": true}))
+	state := f.expect("client/state")
+	if state["player"].(map[string]any)["muted"] != true {
+		t.Errorf("player state = %v, want muted", state["player"])
+	}
+	if s := p.activeSessions()[0]; !s.audio.Muted() {
+		t.Error("the audio player must be muted")
+	}
+	f.c.conn.Close()
+
+	// the next connection starts muted: the mute is the player's, not the connection's
+	f2 := joinForPlayback(t, srv, []string{"playback"})
+	_ = f2
+	waitFor(t, "the new session", func() bool {
+		for _, s := range p.activeSessions() {
+			if s != nil && s.audio != nil && s.audio.Muted() {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestOutputDelayIsOnlyForPairedServers(t *testing.T) {
+	// an unpaired session does not offer it, and ignores the command
+	p, srv, _ := newTestPlayerWithOutput(t, 40, true)
+	f := connectFakeServer(t, srv)
+	f.sendEncrypted("server/hello", map[string]any{"name": "Music Assistant"})
+	f.expect("client/hello")
+	f.sendEncrypted("server/activate", map[string]any{"activities": []string{"playback"}, "active_roles": []string{"player@v1"}})
+	f.answerBurst(1_000_000)
+	state := f.expect("client/state")
+	if cmds := state["player"].(map[string]any)["supported_commands"].([]any); len(cmds) != 2 {
+		t.Errorf("unpaired session offers %v, want volume and mute", cmds)
+	}
+	f.sendEncrypted("server/command", playerCommand("set_output_delay", map[string]any{"output_delay_ms": 300}))
+	time.Sleep(150 * time.Millisecond)
+	if p.store.OutputDelayMS() != 0 {
+		t.Error("an unpaired session must not set the output delay")
+	}
+
+	// a paired one does, keeps the value, and applies it
+	p2, srv2, _ := newTestPlayerWithOutput(t, 40, false)
+	f2, _ := pairViaToken(t, p2, srv2, nil)
+	f2.sendEncrypted("server/activate", map[string]any{"activities": []string{"playback"}, "active_roles": []string{"player@v1"}})
+	f2.answerBurst(1_000_000)
+	state = f2.expect("client/state")
+	cmds := state["player"].(map[string]any)["supported_commands"].([]any)
+	if len(cmds) != 3 || cmds[2] != "set_output_delay" {
+		t.Errorf("paired session offers %v, want set_output_delay too", cmds)
+	}
+	f2.sendEncrypted("server/command", playerCommand("set_output_delay", map[string]any{"output_delay_ms": 250}))
+	state = f2.expect("client/state")
+	if state["player"].(map[string]any)["output_delay_ms"] != float64(250) {
+		t.Errorf("state = %v", state["player"])
+	}
+	if p2.store.OutputDelayMS() != 250 {
+		t.Errorf("stored delay = %d, want 250", p2.store.OutputDelayMS())
+	}
+	if d := p2.activeSessions()[0].audio.outputDelay(); d != 250_000 {
+		t.Errorf("the audio player's delay = %d µs, want 250000", d)
+	}
+}
+
+func TestVolumeChangedOnTheDeviceIsReported(t *testing.T) {
+	p, srv, _ := newTestPlayerWithOutput(t, 40, true)
+	f := joinForPlayback(t, srv, []string{"playback"})
+	devicePlatform(p).mu.Lock()
+	devicePlatform(p).volume = 55 // the ring was turned
+	devicePlatform(p).mu.Unlock()
+	p.volumeChanged(55)
+	state := f.expect("client/state")
+	if state["player"].(map[string]any)["volume"] != float64(55) {
+		t.Errorf("state = %v, want volume 55", state["player"])
+	}
+}
+
+func TestACommandThePlayerDoesNotOfferIsIgnored(t *testing.T) {
+	p, srv, _ := newTestPlayerWithOutput(t, 40, true)
+	f := joinForPlayback(t, srv, []string{"playback"})
+	f.sendEncrypted("server/command", playerCommand("set_multichannel_group", map[string]any{}))
+	f.sendEncrypted("server/command", playerCommand("volume", map[string]any{"volume": 20}))
+	state := f.expect("client/state") // only the volume command answers
+	if state["player"].(map[string]any)["volume"] != float64(20) {
+		t.Errorf("state = %v", state["player"])
+	}
+	if calls := devicePlatform(p).volumeSet; len(calls) != 1 {
+		t.Errorf("volume calls = %v", calls)
+	}
+}
+
+func TestMusicLevelReachesTheAudioAndStaysForNewConnections(t *testing.T) {
+	p, srv, _ := newTestPlayerWithOutput(t, 40, true)
+	f := joinForPlayback(t, srv, []string{"playback"})
+	p.SetMusicLevel(0.25)
+	waitFor(t, "the level", func() bool {
+		s := p.activeSessions()[0]
+		s.audio.mu.Lock()
+		defer s.audio.mu.Unlock()
+		return s.audio.duck == 0.25
+	})
+	f.c.conn.Close()
+	f2 := joinForPlayback(t, srv, []string{"playback"})
+	_ = f2
+	waitFor(t, "the new connection to start at that level", func() bool {
+		for _, s := range p.activeSessions() {
+			if s.audio != nil {
+				s.audio.mu.Lock()
+				d := s.audio.duck
+				s.audio.mu.Unlock()
+				if d == 0.25 {
+					return true
+				}
+			}
+		}
+		return false
+	})
+}
