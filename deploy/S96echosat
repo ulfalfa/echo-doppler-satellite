@@ -29,6 +29,20 @@ start() {
 		&& echo "OK" || echo "FAIL"
 }
 
+# echosat takes the ring over from the Echo's LED daemon: give it back
+restore_ledd() {
+	if ! pidof ledd > /dev/null && [ -r /etc/misto/audioproxyd ]; then
+		. /etc/misto/audioproxyd
+		/usr/local/bin/ledd -t ${AUDIO_TRAIT_REPORT}
+		n=0
+		until /usr/local/bin/lipc-get-prop com.doppler.ledd Pattern > /dev/null 2>&1 || [ $n -ge 40 ]; do
+			sleep 0.25
+			n=$((n+1))
+		done
+	fi
+	/usr/local/bin/lipc-set-prop com.doppler.ledd Pattern off
+}
+
 stop() {
 	printf "Stopping echosat: "
 	# echosat stops its detector child itself
@@ -38,7 +52,7 @@ stop() {
 		rm -f $pidfile
 	done
 	killall mww-detect porcupine_send_shm 2>/dev/null
-	/usr/local/bin/lipc-set-prop com.doppler.ledd Pattern off
+	restore_ledd
 	echo "OK"
 }
 

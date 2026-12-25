@@ -18,6 +18,7 @@ const (
 	restartServiceEntityKey uint32 = 0x4c454406
 	restartDeviceEntityKey  uint32 = 0x4c454407
 	actionButtonEntityKey   uint32 = 0x4c454408
+	lightEntityKey          uint32 = 0x4c454409
 )
 
 const (
@@ -28,11 +29,17 @@ const (
 // buildEntities lists what the satellite offers to Home Assistant.
 func (s *satellite) buildEntities() []entity {
 	return []entity{
+		lightEntity{
+			entityMeta: entityMeta{key: lightEntityKey, objectID: "ring", name: "Ring", icon: "mdi:led-strip-variant"},
+			light:      s.light,
+			effects:    s.ring.Patterns,
+			apply:      s.applyLight,
+		},
 		selectEntity{
 			entityMeta: entityMeta{key: ledEntityKey, objectID: "led_pattern", name: "LED Pattern", icon: "mdi:led-strip-variant"},
-			options:    s.plat.LEDPatterns,
-			get:        s.plat.LED,
-			set:        s.plat.SetLED,
+			options:    s.ledOptions,
+			get:        s.ledChoice,
+			set:        s.setLEDChoice,
 		},
 		switchEntity{
 			entityMeta: entityMeta{key: micMuteEntityKey, objectID: "mic_mute", name: "Mic Mute", icon: "mdi:microphone-off"},
@@ -98,15 +105,83 @@ func (s *satellite) buildEntities() []entity {
 	}
 }
 
-// setLED switches the ring and tells the clients that watch states.
+// Choices of the LED pattern select that are not patterns: the light is off,
+// or shows its plain color.
+const (
+	ledChoiceOff   = "off"
+	ledChoiceColor = "color"
+)
+
+func (s *satellite) ledOptions() ([]string, error) {
+	names, err := s.ring.Patterns()
+	if err != nil {
+		return nil, err
+	}
+	options := []string{ledChoiceOff, ledChoiceColor}
+	for _, n := range names {
+		if n != ledChoiceOff {
+			options = append(options, n)
+		}
+	}
+	return options, nil
+}
+
+// ledChoice is the select's view of the light.
+func (s *satellite) ledChoice() (string, error) {
+	st := s.light.State()
+	switch {
+	case !st.On:
+		return ledChoiceOff, nil
+	case st.Effect != "":
+		return st.Effect, nil
+	}
+	return ledChoiceColor, nil
+}
+
+// setLEDChoice turns the light off, to its plain color, or to a pattern.
+func (s *satellite) setLEDChoice(choice string) error {
+	cmd := lightCommand{hasState: true, state: true, hasEffect: true}
+	switch choice {
+	case ledChoiceOff:
+		cmd = lightCommand{hasState: true}
+	case ledChoiceColor:
+	default:
+		cmd.effect = choice
+	}
+	return s.applyLight(cmd)
+}
+
+// applyLight changes the light, saves it and tells Home Assistant, which
+// shows it as the light and as the pattern select.
+func (s *satellite) applyLight(cmd lightCommand) error {
+	st, err := s.light.Apply(cmd)
+	if err != nil {
+		return err
+	}
+	s.remember(func(p *persistedState) { p.Light = &st })
+	for _, key := range []uint32{lightEntityKey, ledEntityKey} {
+		if e := s.entityByKey(key); e != nil {
+			s.publish(e)
+		}
+	}
+	return nil
+}
+
+// restoreLight shows a saved light state.
+func (s *satellite) restoreLight(st *lightState) {
+	if st != nil {
+		s.light.Restore(*st)
+	}
+}
+
+// setLED shows a pattern for a voice session on the ring, or hands the ring
+// back to the light with ledOff.
 func (s *satellite) setLED(pattern string) {
-	if err := s.plat.SetLED(pattern); err != nil {
-		s.log.Printf("led: %v", err)
+	if pattern == ledOff {
+		s.session.Clear()
 		return
 	}
-	if e := s.entityByKey(ledEntityKey); e != nil {
-		s.publish(e)
-	}
+	s.session.Show(patternContent(pattern, 1))
 }
 
 // pollChanges reads a value every interval and reports the first reading and

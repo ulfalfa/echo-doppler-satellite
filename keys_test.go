@@ -58,8 +58,7 @@ func TestShortPressFiresEventAndStartsVoice(t *testing.T) {
 	sat, ha := subscribedForButton(t, &fakePlatform{})
 	go sat.watchActionButton(bytes.NewReader(pressStream(100*time.Second, 270*time.Millisecond)))
 	expectEvent(t, ha, eventPress)
-	nextState(t, ha, msgSelectState) // the ring switches to "listening"
-	ha.expect(msgVoiceRequest)       // the session a press starts
+	ha.expect(msgVoiceRequest) // the session a press starts
 }
 
 func TestLongPressOnlyFiresEvent(t *testing.T) {

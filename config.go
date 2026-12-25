@@ -70,7 +70,7 @@ func (c *clientConn) announce(payload []byte) error {
 		}
 		c.sat.setLED(ledSpeaking)
 		defer c.sat.setLED(ledOff)
-		c.sat.speak(c, chime, media)
+		c.sat.speak(context.Background(), c, chime, media)
 	}()
 	return nil
 }

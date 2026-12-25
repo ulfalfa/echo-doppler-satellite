@@ -19,16 +19,10 @@ const (
 
 // platform is everything the satellite needs from the device it runs on.
 type platform interface {
-	// SetLED selects a pattern of the LED ring daemon.
-	SetLED(pattern string) error
 	// PlayURL plays an audio file or stream and returns when it has ended.
 	PlayURL(ctx context.Context, url string) error
 	// PauseMusic pauses MPD if it is playing and returns a function that resumes it.
 	PauseMusic() (resume func())
-	// LEDPatterns lists the patterns SetLED accepts.
-	LEDPatterns() ([]string, error)
-	// LED returns the pattern currently shown.
-	LED() (string, error)
 	// SetMicMute mutes or unmutes the microphones in the DSP.
 	SetMicMute(muted bool) error
 	// MuteButton reports whether the mute button on the device is active.
@@ -58,35 +52,8 @@ const (
 	serviceScript = "/etc/init.d/S96echosat"
 )
 
-func (p echoPlatform) SetLED(pattern string) error {
-	return lipcSet("com.doppler.ledd", "Pattern", pattern)
-}
-
 // PlayURL downloads the answer first: the Echo's mpg123 cannot open https
 // URLs, and Home Assistant serves them over https.
-const ledPatternDir = "/usr/local/etc/ledd"
-
-// LEDPatterns lists the animations of the ring daemon; names starting with an
-// underscore are internal to the daemon and left out.
-func (p echoPlatform) LEDPatterns() ([]string, error) {
-	entries, err := os.ReadDir(ledPatternDir)
-	if err != nil {
-		return nil, fmt.Errorf("list led patterns in %s: %w", ledPatternDir, err)
-	}
-	var out []string
-	for _, e := range entries {
-		name, ok := strings.CutSuffix(e.Name(), ".animation")
-		if ok && !strings.HasPrefix(name, "_") {
-			out = append(out, name)
-		}
-	}
-	return out, nil
-}
-
-func (p echoPlatform) LED() (string, error) {
-	return lipcGet("com.doppler.ledd", "Pattern")
-}
-
 func (p echoPlatform) PlayURL(ctx context.Context, url string) error {
 	path, err := downloadToTemp(ctx, url)
 	if err != nil {
@@ -279,6 +246,18 @@ func lipcGet(service, property string) (string, error) {
 func lipcSet(service, property, value string) error {
 	if out, err := exec.Command("/usr/local/bin/lipc-set-prop", service, property, value).CombinedOutput(); err != nil {
 		return fmt.Errorf("set %s %s to %q: %w: %s", service, property, value, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// StopLEDDaemon ends the Echo's own LED daemon, which keeps writing to the
+// ring and would paint over everything echosat shows. Not running is fine.
+// It is killed hard: told to end gently it starts an animation on the chips
+// that would go on without it.
+func (p echoPlatform) StopLEDDaemon() error {
+	out, err := exec.Command("killall", "-9", "ledd").CombinedOutput()
+	if err != nil && !strings.Contains(string(out), "no process") {
+		return fmt.Errorf("stop ledd: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

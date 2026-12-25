@@ -14,13 +14,11 @@ import (
 
 type fakePlatform struct {
 	mu      sync.Mutex
-	leds    []string
 	played  []string
 	paused  int
 	resumed int
 	playErr error
 	clock   []time.Time
-	current string
 
 	volume          int
 	volumeSet       []int
@@ -30,21 +28,23 @@ type fakePlatform struct {
 	buttonMuted     bool
 	buttonErr       error
 	micMute         []bool
+	playBlock       bool // PlayURL runs until its context ends
+	playInterrupted int
 }
 
-func (p *fakePlatform) SetLED(pattern string) error {
+func (p *fakePlatform) PlayURL(ctx context.Context, url string) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.leds = append(p.leds, pattern)
-	p.current = pattern
-	return nil
-}
-
-func (p *fakePlatform) PlayURL(_ context.Context, url string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.played = append(p.played, url)
-	return p.playErr
+	block, err := p.playBlock, p.playErr
+	p.mu.Unlock()
+	if block {
+		<-ctx.Done()
+		p.mu.Lock()
+		p.playInterrupted++
+		p.mu.Unlock()
+		return ctx.Err()
+	}
+	return err
 }
 
 func (p *fakePlatform) PauseMusic() func() {
@@ -58,10 +58,10 @@ func (p *fakePlatform) PauseMusic() func() {
 	}
 }
 
-func (p *fakePlatform) snapshot() (leds, played []string, paused, resumed int) {
+func (p *fakePlatform) snapshot() (played []string, paused, resumed int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return append([]string(nil), p.leds...), append([]string(nil), p.played...), p.paused, p.resumed
+	return append([]string(nil), p.played...), p.paused, p.resumed
 }
 
 type frame struct {
@@ -85,7 +85,12 @@ func newSatelliteForTest(t *testing.T, plat platform) *satellite {
 	if err := dets.SetActive([]string{"hey_jarvis"}); err != nil {
 		t.Fatal(err)
 	}
-	return newSatellite(cfg, plat, hub, dets, store, log.New(io.Discard, "", 0))
+	ring := newRingDriver(&recorder{}, testPatterns, log.New(io.Discard, "", 0))
+	leds := &ledHistory{}
+	ring.observe = leds.record
+	sat := newSatellite(cfg, plat, hub, dets, ring, store, log.New(io.Discard, "", 0))
+	testLEDs.Store(sat, leds)
+	return sat
 }
 
 // connectHA wires a fake Home Assistant to the satellite.
@@ -177,19 +182,6 @@ func (p *fakePlatform) SetClock(t time.Time) error {
 	defer p.mu.Unlock()
 	p.clock = append(p.clock, t)
 	return nil
-}
-
-var fakePatterns = []string{"off", "zzz_comets", "solid_red"}
-
-func (p *fakePlatform) LEDPatterns() ([]string, error) { return fakePatterns, nil }
-
-func (p *fakePlatform) LED() (string, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.current == "" {
-		return "off", nil
-	}
-	return p.current, nil
 }
 
 func (p *fakePlatform) Volume() (int, error) {
@@ -289,4 +281,41 @@ func newDetectorsForTest(hub *micHub) (*detectors, *detectorLog) {
 		return ctx.Err()
 	}
 	return newDetectors(log.New(io.Discard, "", 0), hub, testModels, 2, run), rec
+}
+
+// testPatterns are the pattern names the satellite uses or offers in tests.
+var testPatterns = mapPatterns{
+	"off": {}, "solid_red": {}, "zzz_comets": {}, "zzz_rainbow": {}, "alexa_thinking": {},
+	"active-talking": {}, "error": {},
+}
+
+// ledHistory records what a voice session showed on the ring.
+type ledHistory struct {
+	mu       sync.Mutex
+	patterns []string
+}
+
+func (l *ledHistory) record(p ringPriority, c ringContent) {
+	if p != ringSession {
+		return
+	}
+	name := c.pattern
+	if c.empty() {
+		name = ledOff
+	}
+	l.mu.Lock()
+	l.patterns = append(l.patterns, name)
+	l.mu.Unlock()
+}
+
+var testLEDs sync.Map // *satellite -> *ledHistory
+
+// sessionLEDs lists the patterns the satellite's voice sessions showed, in order;
+// handing the ring back is "off".
+func sessionLEDs(sat *satellite) []string {
+	v, _ := testLEDs.Load(sat)
+	l := v.(*ledHistory)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.patterns...)
 }

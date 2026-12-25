@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -29,6 +30,8 @@ func main() {
 	pulse := flag.String("pulse", "unix:/var/run/pulse/native", "PulseAudio server for playback")
 	player := flag.String("player", "mpg123", "program that plays a URL")
 	mpdPassword := flag.String("mpd-password", "", "MPD password, used to pause music while answering")
+	ringGlob := flag.String("ring", "/sys/bus/i2c/devices/2-003[2-5]/all_leds", "files of the four LED chips of the ring")
+	patternDir := flag.String("ring-patterns", "/usr/local/etc/ledd", "directory with the ring patterns (NAME.animation)")
 	micPath := flag.String("mic", "/tmp/spy", "FIFO with 16 kHz mono s16 microphone audio")
 	detector := flag.String("detector", "", "wake word detector program, started as: program model cutoff host port id")
 	modelDir := flag.String("wake-word-dir", "", "directory with the wake word models (NAME.tflite and NAME.json)")
@@ -75,7 +78,19 @@ func main() {
 	mic := newMicHub(logger)
 	dets := newDetectors(logger, mic, models, maxActiveWakeWords, execRunner{binary: *detector, host: host, port: port}.run)
 	restoreState(saved, plat, mic, dets, strings.Split(*defaultWakeWords, ","), logger)
-	sat := newSatellite(cfg, plat, mic, dets, newStateStore(*statePath, saved), logger)
+	ring, err := openRing(*ringGlob, *patternDir, logger)
+	if err != nil {
+		logger.Fatalf("ring: %v", err)
+	}
+	// the Echo's own daemon repaints the ring all the time: it makes way
+	if err := plat.StopLEDDaemon(); err != nil {
+		logger.Printf("the ring may flicker, the LED daemon is still running: %v", err)
+	}
+	if err := ring.Takeover(); err != nil {
+		logger.Printf("ring: %v", err)
+	}
+	sat := newSatellite(cfg, plat, mic, dets, ring, newStateStore(*statePath, saved), logger)
+	sat.restoreLight(saved.Light)
 
 	apiLn, err := net.Listen("tcp", *apiAddr)
 	if err != nil {
@@ -91,6 +106,7 @@ func main() {
 	defer stop()
 	go mic.serveMic(ctx, *micPath)
 	dets.Start(ctx)
+	go ring.Run(ctx)
 
 	errc := make(chan error, 2)
 	go func() { errc <- sat.serve(apiLn) }()
@@ -116,6 +132,19 @@ func main() {
 	case <-ctx.Done():
 		logger.Printf("shutting down")
 	}
+}
+
+// openRing finds the LED chips and the patterns.
+func openRing(glob, patternDir string, logger *log.Logger) (*ringDriver, error) {
+	files, err := filepath.Glob(glob)
+	if err != nil {
+		return nil, fmt.Errorf("find the LED chips with %q: %w", glob, err)
+	}
+	hw, err := newLP5523Ring(files)
+	if err != nil {
+		return nil, err
+	}
+	return newRingDriver(hw, newDirPatterns(patternDir), logger), nil
 }
 
 func macAddress(iface string) (string, error) {

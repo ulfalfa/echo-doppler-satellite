@@ -14,10 +14,11 @@ import (
 // persistedState is what survives a restart of the satellite or the device.
 // Pointers mark values that were never set and keep their default.
 type persistedState struct {
-	MicMuted        bool     `json:"mic_muted"`
-	ActiveWakeWords []string `json:"active_wake_words,omitempty"`
-	WakeCutoff      *float64 `json:"wake_cutoff,omitempty"`
-	Volume          *int     `json:"volume,omitempty"`
+	MicMuted        bool        `json:"mic_muted"`
+	ActiveWakeWords []string    `json:"active_wake_words,omitempty"`
+	Light           *lightState `json:"light,omitempty"`
+	WakeCutoff      *float64    `json:"wake_cutoff,omitempty"`
+	Volume          *int        `json:"volume,omitempty"`
 }
 
 // loadState reads the state file; a missing file is an empty state.

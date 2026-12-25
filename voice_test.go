@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"testing"
@@ -95,7 +96,8 @@ func TestFullConversation(t *testing.T) {
 	if err := result(t, done); err != nil {
 		t.Fatalf("runVoice: %v", err)
 	}
-	leds, played, paused, resumed := plat.snapshot()
+	played, paused, resumed := plat.snapshot()
+	leds := sessionLEDs(sat)
 	if len(played) != 1 || played[0] != "http://ha.local:8123/api/tts_proxy/x.mp3" {
 		t.Errorf("played = %v", played)
 	}
@@ -119,6 +121,7 @@ func TestEndOfSpeechStopsAudio(t *testing.T) {
 	if _, err := pw.Write(bytes.Repeat([]byte{1}, 2048)); err != nil {
 		t.Fatal(err)
 	}
+	ha.send(msgVoiceEvent, eventFrame(evRunStart))
 	ha.send(msgVoiceEvent, eventFrame(evSTTVADEnd))
 
 	var got []byte
@@ -157,7 +160,7 @@ func TestAssistErrorEvent(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error")
 	}
-	leds, _, _, _ := plat.snapshot()
+	leds := sessionLEDs(sat)
 	if len(leds) < 3 || leds[0] != ledListening || leds[len(leds)-2] != ledError || leds[len(leds)-1] != ledOff {
 		t.Errorf("led patterns = %v, want listening, error, off", leds)
 	}
@@ -220,6 +223,7 @@ func TestPlaybackFailureIsReported(t *testing.T) {
 	done := startVoice(t, sat, ha, io.NopCloser(bytes.NewReader(make([]byte, 64))))
 	acceptStart(t, ha, "jarvis")
 	readAudio(t, ha)
+	ha.send(msgVoiceEvent, eventFrame(evRunStart))
 	ha.send(msgVoiceEvent, eventFrame(evTTSEnd, "url", "http://x/y.mp3"))
 	finished, err := parseMessage(ha.expect(msgVoiceAnnounceFinished))
 	if err != nil {
@@ -231,5 +235,89 @@ func TestPlaybackFailureIsReported(t *testing.T) {
 	ha.send(msgVoiceEvent, eventFrame(evRunEnd))
 	if err := result(t, done); err != nil {
 		t.Fatalf("runVoice: %v", err)
+	}
+}
+
+// playing reports how many URLs the fake player has been given.
+func (p *fakePlatform) playing() int {
+	played, _, _ := p.snapshot()
+	return len(played)
+}
+
+func TestWakeUpInterruptsTheSpokenAnswer(t *testing.T) {
+	plat := &fakePlatform{playBlock: true}
+	sat := newSatelliteForTest(t, plat)
+	ha := connectHA(t, sat)
+	first := startVoice(t, sat, ha, io.NopCloser(bytes.NewReader(make([]byte, 64))))
+	acceptStart(t, ha, "jarvis")
+	readAudio(t, ha)
+	ha.send(msgVoiceEvent, eventFrame(evRunStart))
+	ha.send(msgVoiceEvent, eventFrame(evTTSStart, "text", "long answer"))
+	ha.send(msgVoiceEvent, eventFrame(evTTSEnd, "url", "http://x/long.mp3"))
+	waitFor(t, "the answer to be playing", func() bool { return plat.playing() == 1 })
+
+	second := make(chan error, 1)
+	go func() { second <- sat.runVoice(io.NopCloser(bytes.NewReader(nil)), "second") }()
+	acceptStart(t, ha, "second") // the new session starts after the old one ended
+	if err := result(t, first); !errors.Is(err, context.Canceled) {
+		t.Errorf("first session ended with %v, want context.Canceled", err)
+	}
+	plat.mu.Lock()
+	interrupted := plat.playInterrupted
+	plat.mu.Unlock()
+	if interrupted != 1 {
+		t.Errorf("playback interrupted %d times, want 1", interrupted)
+	}
+	ha.send(msgVoiceEvent, eventFrame(evRunStart))
+	ha.send(msgVoiceEvent, eventFrame(evRunEnd))
+	if err := result(t, second); err != nil {
+		t.Errorf("second session: %v", err)
+	}
+	_, paused, resumed := plat.snapshot()
+	if paused != 1 || resumed != 1 {
+		t.Errorf("music paused %d / resumed %d, want 1 / 1 (released after the interruption)", paused, resumed)
+	}
+}
+
+func TestWakeUpDoesNotInterruptBeforeTheAnswer(t *testing.T) {
+	sat := newSatelliteForTest(t, &fakePlatform{})
+	ha := connectHA(t, sat)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	first := startVoice(t, sat, ha, pr)
+	acceptStart(t, ha, "jarvis")
+	ha.send(msgVoiceEvent, eventFrame(evRunStart))
+	ha.send(msgVoiceEvent, eventFrame(evIntentStart)) // thinking, nothing spoken yet
+
+	err := sat.runVoice(io.NopCloser(bytes.NewReader(nil)), "second")
+	if !errors.Is(err, errVoiceBusy) {
+		t.Errorf("second session: %v, want errVoiceBusy", err)
+	}
+	ha.conn.Close() // the connection is gone: the first session ends at once
+	if err := result(t, first); !errors.Is(err, context.Canceled) {
+		t.Errorf("first session ended with %v, want context.Canceled", err)
+	}
+}
+
+func TestEventsBeforeRunStartAreIgnored(t *testing.T) {
+	sat := newSatelliteForTest(t, &fakePlatform{})
+	ha := connectHA(t, sat)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	done := startVoice(t, sat, ha, pr)
+	acceptStart(t, ha, "jarvis")
+
+	ha.send(msgVoiceEvent, eventFrame(evRunEnd)) // left over from an interrupted session
+	ha.send(msgPingRequest, nil)
+	ha.expect(msgPingResponse) // the stale event was processed before this
+	select {
+	case err := <-done:
+		t.Fatalf("a stale RUN_END ended the session: %v", err)
+	default:
+	}
+	ha.send(msgVoiceEvent, eventFrame(evRunStart))
+	ha.send(msgVoiceEvent, eventFrame(evRunEnd))
+	if err := result(t, done); err != nil {
+		t.Errorf("session: %v", err)
 	}
 }

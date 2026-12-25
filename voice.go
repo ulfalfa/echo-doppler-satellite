@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -30,9 +31,10 @@ const (
 const (
 	msgVoiceAnnounceFinished = 120
 
-	audioChunkBytes = 1024
-	responseTimeout = 5 * time.Second
-	sessionTimeout  = 60 * time.Second
+	audioChunkBytes  = 1024
+	responseTimeout  = 5 * time.Second
+	interruptTimeout = 3 * time.Second
+	sessionTimeout   = 60 * time.Second
 
 	ledListening = "zzz_comets"
 	ledThinking  = "alexa_thinking"
@@ -207,35 +209,82 @@ func (c *clientConn) streamAudio(s *voiceSession, audio io.Reader) error {
 	}
 }
 
-func (s *satellite) startVoice() (*clientConn, error) {
+// activeSession is the voice session that is running.
+type activeSession struct {
+	client   *clientConn // the connection to Home Assistant that the session uses
+	cancel   context.CancelFunc
+	done     chan struct{} // closed when the session has completely ended
+	speaking atomic.Bool   // the answer is being prepared or spoken: a new wake-up may interrupt it
+}
+
+// startVoice claims the voice session slot. While a session is only
+// listening or thinking a new one is refused; once the answer is being
+// spoken it is interrupted and the new one starts after it has ended.
+func (s *satellite) startVoice() (*clientConn, *activeSession, context.Context, error) {
+	s.mu.Lock()
+	if s.active == nil {
+		s.mu.Unlock()
+		return nil, nil, nil, errNoClient
+	}
+	if cur := s.current; cur != nil {
+		if !cur.speaking.Load() {
+			s.mu.Unlock()
+			return nil, nil, nil, errVoiceBusy
+		}
+		cur.cancel()
+		s.mu.Unlock()
+		select {
+		case <-cur.done:
+		case <-time.After(interruptTimeout):
+			return nil, nil, nil, errors.New("the running voice session did not stop")
+		}
+		s.mu.Lock()
+		if s.current != nil || s.active == nil {
+			s.mu.Unlock()
+			return nil, nil, nil, errVoiceBusy
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c := s.active
+	a := &activeSession{client: c, cancel: cancel, done: make(chan struct{})}
+	s.current = a
+	s.mu.Unlock()
+	return c, a, ctx, nil
+}
+
+// endSessionOf stops the voice session that uses the connection c, which is
+// gone: it could not receive any more events.
+func (s *satellite) endSessionOf(c *clientConn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.active == nil {
-		return nil, errNoClient
+	if s.current != nil && s.current.client == c {
+		s.current.cancel()
 	}
-	if s.busy {
-		return nil, errVoiceBusy
-	}
-	s.busy = true
-	return s.active, nil
 }
 
-func (s *satellite) finishVoice() {
+func (s *satellite) finishVoice(a *activeSession) {
 	s.mu.Lock()
-	s.busy = false
+	if s.current == a {
+		s.current = nil
+	}
 	s.mu.Unlock()
+	a.cancel()
+	close(a.done)
 }
 
-// runVoice handles one wake-word event: it asks Home Assistant to start a
-// pipeline, streams the microphone audio, follows the events and plays the
-// spoken answer. It closes audio before returning.
+// runVoice handles one wake-up: it asks Home Assistant to start a pipeline,
+// streams the microphone audio, follows the events and plays the spoken
+// answer. It closes audio before returning and returns context.Canceled
+// when a later wake-up interrupted it.
 func (s *satellite) runVoice(audio io.ReadCloser, phrase string) error {
 	defer audio.Close()
-	c, err := s.startVoice()
+	c, active, ctx, err := s.startVoice()
 	if err != nil {
 		return err
 	}
-	defer s.finishVoice()
+	// registered first, so that it runs last: a session that waits for this
+	// one starts only when everything here is cleaned up
+	defer s.finishVoice(active)
 	sess, err := c.beginSession()
 	if err != nil {
 		return err
@@ -257,6 +306,8 @@ func (s *satellite) runVoice(audio io.ReadCloser, phrase string) error {
 		}
 	case <-time.After(responseTimeout):
 		return errors.New("home assistant did not answer the voice start request")
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 
 	stop := make(chan struct{})
@@ -278,19 +329,32 @@ func (s *satellite) runVoice(audio io.ReadCloser, phrase string) error {
 		}
 	}()
 
-	return s.followEvents(c, sess, stopAudio)
+	return s.followEvents(ctx, c, sess, active, stopAudio)
 }
 
-func (s *satellite) followEvents(c *clientConn, sess *voiceSession, stopAudio func()) error {
+func (s *satellite) followEvents(ctx context.Context, c *clientConn, sess *voiceSession, active *activeSession, stopAudio func()) error {
 	timeout := time.NewTimer(sessionTimeout)
 	defer timeout.Stop()
+	started := false
 	for {
 		select {
 		case ev := <-sess.events:
-			done, err := s.handleEvent(c, ev, stopAudio)
+			// Events that were still on their way from an interrupted
+			// session must not end this one: its own start is RUN_START.
+			if !started {
+				if ev.typ == evRunStart {
+					started = true
+				} else if ev.typ != evError {
+					s.log.Printf("voice: event %d before the run started ignored", ev.typ)
+					continue
+				}
+			}
+			done, err := s.handleEvent(ctx, c, active, ev, stopAudio)
 			if err != nil || done {
 				return err
 			}
+		case <-ctx.Done():
+			return ctx.Err()
 		case <-timeout.C:
 			return errors.New("voice session timed out")
 		}
@@ -298,7 +362,7 @@ func (s *satellite) followEvents(c *clientConn, sess *voiceSession, stopAudio fu
 }
 
 // handleEvent reports done when the pipeline run has ended.
-func (s *satellite) handleEvent(c *clientConn, ev voiceEvent, stopAudio func()) (done bool, err error) {
+func (s *satellite) handleEvent(ctx context.Context, c *clientConn, active *activeSession, ev voiceEvent, stopAudio func()) (done bool, err error) {
 	s.log.Printf("voice: event %d %v", ev.typ, ev.data)
 	switch ev.typ {
 	case evRunStart:
@@ -313,11 +377,13 @@ func (s *satellite) handleEvent(c *clientConn, ev voiceEvent, stopAudio func()) 
 		s.log.Printf("voice: answer %q", ev.data["speech"])
 	case evWakeRejected:
 		s.log.Printf("voice: wake word rejected by home assistant")
+	case evTTSStart:
+		active.speaking.Store(true)
 	case evTTSEnd:
 		stopAudio()
 		if url := ev.data["url"]; url != "" {
 			s.setLED(ledSpeaking)
-			s.speak(c, "", url)
+			s.speak(ctx, c, url)
 		} else {
 			s.log.Printf("voice: tts end without url: %v", ev.data)
 		}
@@ -333,13 +399,19 @@ func (s *satellite) handleEvent(c *clientConn, ev voiceEvent, stopAudio func()) 
 }
 
 // speak plays the given URLs and tells Home Assistant when it is finished.
-func (s *satellite) speak(c *clientConn, urls ...string) {
+// An interrupted answer is not reported: the new session replaces it.
+func (s *satellite) speak(parent context.Context, c *clientConn, urls ...string) {
 	resume := s.plat.PauseMusic()
 	defer resume()
-	ctx, cancel := context.WithTimeout(context.Background(), announceTimeout)
+	ctx, cancel := context.WithTimeout(parent, announceTimeout)
 	defer cancel()
+	err := s.playAll(ctx, urls...)
+	if parent.Err() != nil {
+		s.log.Printf("voice: answer interrupted")
+		return
+	}
 	success := true
-	if err := s.playAll(ctx, urls...); err != nil {
+	if err != nil {
 		s.log.Printf("voice: play answer: %v", err)
 		success = false
 	}

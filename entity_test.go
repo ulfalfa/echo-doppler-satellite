@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"math"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -78,6 +79,7 @@ func TestEntitiesAreListed(t *testing.T) {
 		typ      int
 		objectID string
 	}{
+		{msgListEntitiesLight, "ring"},
 		{msgListEntitiesSelect, "led_pattern"},
 		{msgListEntitiesSwitch, "mic_mute"},
 		{msgListEntitiesNumber, "volume"},
@@ -111,13 +113,16 @@ func TestKeysAreUnique(t *testing.T) {
 }
 
 func TestStatesAreReportedOnSubscribe(t *testing.T) {
-	plat := &fakePlatform{current: "zzz_comets", volume: 80, wifi: -59}
+	plat := &fakePlatform{volume: 80, wifi: -59}
 	sat := newSatelliteForTest(t, plat)
 	ha := connectHA(t, sat)
 	states := subscribeAndReadStates(t, sat, ha)
 
-	if got := states[ledEntityKey].str(2); got != "zzz_comets" {
-		t.Errorf("led state = %q", got)
+	if got := states[ledEntityKey].str(2); got != ledChoiceOff {
+		t.Errorf("led state = %q, want the light to be off", got)
+	}
+	if states[lightEntityKey].boolean(2) {
+		t.Error("the light must start off")
 	}
 	if states[micMuteEntityKey].boolean(2) {
 		t.Error("microphone must start unmuted")
@@ -133,19 +138,27 @@ func TestStatesAreReportedOnSubscribe(t *testing.T) {
 	}
 }
 
-func TestLEDCommandSwitchesRingAndReportsState(t *testing.T) {
-	plat := &fakePlatform{}
-	sat := newSatelliteForTest(t, plat)
+func TestLEDChoiceSwitchesTheLightAndReportsBothViews(t *testing.T) {
+	sat := newSatelliteForTest(t, &fakePlatform{})
 	ha := connectHA(t, sat)
 	subscribeAndReadStates(t, sat, ha)
 
-	ha.send(msgSelectCommand, selectCommand(ledEntityKey, "solid_red"))
-	if got := nextState(t, ha, msgSelectState).str(2); got != "solid_red" {
-		t.Errorf("reported state = %q, want solid_red", got)
+	ha.send(msgSelectCommand, selectCommand(ledEntityKey, "zzz_comets"))
+	lightState := nextState(t, ha, msgLightState)
+	if !lightState.boolean(2) || lightState.str(9) != "" && lightState.str(9) != noEffect && lightState.str(9) != "zzz_comets" {
+		t.Errorf("light state = on %v, effect %q", lightState.boolean(2), lightState.str(9))
 	}
-	if leds, _, _, _ := plat.snapshot(); len(leds) != 1 || leds[0] != "solid_red" {
-		t.Errorf("led patterns = %v, want [solid_red]", leds)
+	if got := nextState(t, ha, msgSelectState).str(2); got != "zzz_comets" {
+		t.Errorf("select state = %q, want zzz_comets", got)
 	}
+	if st := sat.light.State(); !st.On || st.Effect != "zzz_comets" {
+		t.Errorf("light = %+v, want on with the comets", st)
+	}
+
+	ha.send(msgSelectCommand, selectCommand(ledEntityKey, ledChoiceColor))
+	waitFor(t, "the plain color", func() bool { st := sat.light.State(); return st.On && st.Effect == "" })
+	ha.send(msgSelectCommand, selectCommand(ledEntityKey, ledChoiceOff))
+	waitFor(t, "the light to go off", func() bool { return !sat.light.State().On })
 }
 
 func TestInvalidCommandsAreIgnored(t *testing.T) {
@@ -160,10 +173,9 @@ func TestInvalidCommandsAreIgnored(t *testing.T) {
 	ha.send(msgNumberCommand, numberCommand(wakeCutoffEntityKey, 0.5)) // out of range
 	ha.send(msgPingRequest, nil)
 	ha.expect(msgPingResponse) // all commands were processed before this
-	leds, _, _, _ := plat.snapshot()
-	if len(leds) != 0 || len(plat.volumeSet) != 0 || sat.detectors.Cutoff() != 0.97 || sat.mic.Muted() {
-		t.Errorf("an invalid command had an effect: leds=%v volume=%v cutoff=%v muted=%v",
-			leds, plat.volumeSet, sat.detectors.Cutoff(), sat.mic.Muted())
+	if sat.light.State().On || len(plat.volumeSet) != 0 || sat.detectors.Cutoff() != 0.97 || sat.mic.Muted() {
+		t.Errorf("an invalid command had an effect: light=%+v volume=%v cutoff=%v muted=%v",
+			sat.light.State(), plat.volumeSet, sat.detectors.Cutoff(), sat.mic.Muted())
 	}
 }
 
@@ -229,13 +241,18 @@ func TestRestartButtons(t *testing.T) {
 	}
 }
 
-func TestVoiceLEDChangesAreReported(t *testing.T) {
+func TestSessionPatternDoesNotChangeTheLight(t *testing.T) {
 	sat := newSatelliteForTest(t, &fakePlatform{})
-	ha := connectHA(t, sat)
-	subscribeAndReadStates(t, sat, ha)
 	sat.setLED("zzz_comets")
-	if got := nextState(t, ha, msgSelectState).str(2); got != "zzz_comets" {
-		t.Errorf("reported state = %q, want zzz_comets", got)
+	if st := sat.light.State(); st.On {
+		t.Errorf("a voice session changed the light: %+v", st)
+	}
+	if got := sessionLEDs(sat); !reflect.DeepEqual(got, []string{"zzz_comets"}) {
+		t.Errorf("session patterns = %v", got)
+	}
+	sat.setLED(ledOff)
+	if got := sessionLEDs(sat); !reflect.DeepEqual(got, []string{"zzz_comets", ledOff}) {
+		t.Errorf("session patterns = %v, want the ring handed back", got)
 	}
 }
 

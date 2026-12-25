@@ -24,11 +24,14 @@ const (
 	msgDeviceInfoRequest   = 9
 	msgDeviceInfoResponse  = 10
 	msgListEntitiesRequest = 11
+	msgListEntitiesLight   = 15
 	msgListEntitiesSensor  = 16
 	msgListEntitiesSwitch  = 17
 	msgListEntitiesDone    = 19
+	msgLightState          = 24
 	msgSensorState         = 25
 	msgSwitchState         = 26
+	msgLightCommand        = 32
 	msgSwitchCommand       = 33
 	msgListEntitiesNumber  = 49
 	msgNumberState         = 50
@@ -89,18 +92,23 @@ type satellite struct {
 	plat      platform
 	mic       *micHub
 	detectors *detectors
+	ring      *ringDriver
+	light     *lightController
+	session   *ringClaim // what a voice session shows on the ring
 	store     *stateStore
 	entities  []entity
 	log       *log.Logger
 
 	mu       sync.Mutex
 	active   *clientConn              // subscribed client, nil when none
-	busy     bool                     // a voice session is running
+	current  *activeSession           // the running voice session, nil when idle
 	watching map[*clientConn]struct{} // clients that subscribed to entity states
 }
 
-func newSatellite(cfg deviceConfig, plat platform, mic *micHub, dets *detectors, store *stateStore, logger *log.Logger) *satellite {
-	s := &satellite{cfg: cfg, plat: plat, mic: mic, detectors: dets, store: store, log: logger, watching: map[*clientConn]struct{}{}}
+func newSatellite(cfg deviceConfig, plat platform, mic *micHub, dets *detectors, ring *ringDriver, store *stateStore, logger *log.Logger) *satellite {
+	s := &satellite{cfg: cfg, plat: plat, mic: mic, detectors: dets, ring: ring, store: store, log: logger, watching: map[*clientConn]struct{}{}}
+	s.light = newLightController(ring.Claim(ringBase), ring.Patterns)
+	s.session = ring.Claim(ringSession)
 	s.entities = s.buildEntities()
 	return s
 }
@@ -122,6 +130,7 @@ func (s *satellite) serve(ln net.Listener) error {
 func (s *satellite) handle(conn net.Conn) {
 	c := &clientConn{conn: conn, sat: s}
 	defer func() {
+		s.endSessionOf(c)
 		s.clearActive(c)
 		s.removeWatcher(c)
 		conn.Close()
@@ -220,7 +229,7 @@ func (c *clientConn) dispatch(typ int, payload []byte) (done bool, err error) {
 		return true, c.send(msgDisconnectResponse, nil)
 	case msgSubscribeStates:
 		return false, c.subscribeStates()
-	case msgSelectCommand, msgSwitchCommand, msgNumberCommand, msgButtonCommand:
+	case msgSelectCommand, msgSwitchCommand, msgNumberCommand, msgButtonCommand, msgLightCommand:
 		return false, c.entityCommand(typ, payload)
 	case msgSubscribeLogs, msgSubscribeServices, msgSubscribeHAStates:
 		return false, nil // nothing to report

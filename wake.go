@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -52,7 +53,11 @@ func (s *satellite) handleWake(conn net.Conn) {
 func (s *satellite) startVoiceSession(phrase string) {
 	sub := s.mic.subscribe()
 	go func() {
-		if err := s.runVoice(sub, phrase); err != nil {
+		err := s.runVoice(sub, phrase)
+		switch {
+		case errors.Is(err, context.Canceled):
+			s.log.Printf("voice: session interrupted by a new wake-up")
+		case err != nil:
 			s.log.Printf("voice: %v", err)
 		}
 	}()

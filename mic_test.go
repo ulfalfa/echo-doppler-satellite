@@ -103,6 +103,7 @@ func TestWakeConnectionStartsSessionWithMicrophoneAudio(t *testing.T) {
 		hub.dispatch(append([]byte(nil), chunk...))
 		total += len(chunk)
 	}
+	ha.send(msgVoiceEvent, eventFrame(evRunStart))
 	forwarded := 0
 	for forwarded < total {
 		m, err := parseMessage(ha.expect(msgVoiceAudio))
