@@ -1,0 +1,235 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"testing"
+	"time"
+)
+
+// startVoice subscribes a fake Home Assistant and starts runVoice on the
+// given microphone source. The returned channel delivers runVoice's result.
+func startVoice(t *testing.T, sat *satellite, ha *fakeHA, mic io.ReadCloser) chan error {
+	t.Helper()
+	ha.subscribeVoice()
+	waitFor(t, "subscription", func() bool { return sat.activeClient() != nil })
+	done := make(chan error, 1)
+	go func() { done <- sat.runVoice(mic) }()
+	return done
+}
+
+func result(t *testing.T, done chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("runVoice did not return")
+	}
+	return nil
+}
+
+// readAudio collects VoiceAssistantAudio frames until the end marker.
+func readAudio(t *testing.T, ha *fakeHA) (data []byte) {
+	t.Helper()
+	for {
+		m, err := parseMessage(ha.expect(msgVoiceAudio))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data = append(data, m[1].b...)
+		if m.boolean(2) {
+			return data
+		}
+	}
+}
+
+func acceptStart(t *testing.T, ha *fakeHA) {
+	t.Helper()
+	m, err := parseMessage(ha.expect(msgVoiceRequest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.boolean(1) {
+		t.Error("voice request: start = false")
+	}
+	if m.str(5) != "jarvis" {
+		t.Errorf("wake word phrase = %q, want jarvis", m.str(5))
+	}
+	if m.uvarint(3) != 0 {
+		t.Errorf("flags = %d, want 0 (wake word already detected on the device)", m.uvarint(3))
+	}
+	ha.send(msgVoiceResponse, nil) // port 0, no error: audio over the API
+}
+
+func TestFullConversation(t *testing.T) {
+	plat := &fakePlatform{}
+	sat := newSatelliteForTest(t, plat)
+	ha := connectHA(t, sat)
+
+	mic := bytes.Repeat([]byte{0x11, 0x22}, 1500) // 3000 bytes, then EOF
+	done := startVoice(t, sat, ha, io.NopCloser(bytes.NewReader(mic)))
+
+	acceptStart(t, ha)
+	if got := readAudio(t, ha); !bytes.Equal(got, mic) {
+		t.Errorf("forwarded %d audio bytes, want %d identical bytes", len(got), len(mic))
+	}
+
+	ha.send(msgVoiceEvent, eventFrame(evRunStart))
+	ha.send(msgVoiceEvent, eventFrame(evSTTVADEnd))
+	ha.send(msgVoiceEvent, eventFrame(evSTTEnd, "text", "wie spät ist es"))
+	ha.send(msgVoiceEvent, eventFrame(evIntentEnd, "speech", "Es ist drei Uhr"))
+	ha.send(msgVoiceEvent, eventFrame(evTTSStart, "text", "Es ist drei Uhr"))
+	ha.send(msgVoiceEvent, eventFrame(evTTSEnd, "url", "http://ha.local:8123/api/tts_proxy/x.mp3"))
+
+	finished, err := parseMessage(ha.expect(msgVoiceAnnounceFinished))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !finished.boolean(1) {
+		t.Error("announce finished: success = false")
+	}
+	ha.send(msgVoiceEvent, eventFrame(evRunEnd))
+
+	if err := result(t, done); err != nil {
+		t.Fatalf("runVoice: %v", err)
+	}
+	leds, played, paused, resumed := plat.snapshot()
+	if len(played) != 1 || played[0] != "http://ha.local:8123/api/tts_proxy/x.mp3" {
+		t.Errorf("played = %v", played)
+	}
+	if paused != 1 || resumed != 1 {
+		t.Errorf("music paused %d / resumed %d times, want 1 / 1", paused, resumed)
+	}
+	if len(leds) == 0 || leds[len(leds)-1] != ledOff {
+		t.Errorf("led patterns = %v, want to end with %q", leds, ledOff)
+	}
+}
+
+func TestEndOfSpeechStopsAudio(t *testing.T) {
+	plat := &fakePlatform{}
+	sat := newSatelliteForTest(t, plat)
+	ha := connectHA(t, sat)
+
+	pr, pw := io.Pipe() // microphone that never ends on its own
+	done := startVoice(t, sat, ha, pr)
+	acceptStart(t, ha)
+
+	if _, err := pw.Write(bytes.Repeat([]byte{1}, 2048)); err != nil {
+		t.Fatal(err)
+	}
+	ha.send(msgVoiceEvent, eventFrame(evSTTVADEnd))
+
+	var got []byte
+	for {
+		m, err := parseMessage(ha.expect(msgVoiceAudio))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, m[1].b...)
+		if m.boolean(2) {
+			break
+		}
+	}
+	if len(got) != 2048 {
+		t.Errorf("got %d audio bytes before the end marker, want 2048", len(got))
+	}
+	ha.send(msgVoiceEvent, eventFrame(evRunEnd))
+	if err := result(t, done); err != nil {
+		t.Fatalf("runVoice: %v", err)
+	}
+	if _, err := pw.Write([]byte{1}); err == nil {
+		t.Error("microphone source should be closed after the session")
+	}
+}
+
+func TestAssistErrorEvent(t *testing.T) {
+	plat := &fakePlatform{}
+	sat := newSatelliteForTest(t, plat)
+	ha := connectHA(t, sat)
+	done := startVoice(t, sat, ha, io.NopCloser(bytes.NewReader(make([]byte, 100))))
+	acceptStart(t, ha)
+	readAudio(t, ha)
+
+	ha.send(msgVoiceEvent, eventFrame(evError, "code", "stt-no-text-recognized", "message", "no text"))
+	err := result(t, done)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	leds, _, _, _ := plat.snapshot()
+	if len(leds) < 3 || leds[0] != ledListening || leds[len(leds)-2] != ledError || leds[len(leds)-1] != ledOff {
+		t.Errorf("led patterns = %v, want listening, error, off", leds)
+	}
+}
+
+func TestStartRefused(t *testing.T) {
+	sat := newSatelliteForTest(t, &fakePlatform{})
+	ha := connectHA(t, sat)
+	done := startVoice(t, sat, ha, io.NopCloser(bytes.NewReader(nil)))
+	ha.expect(msgVoiceRequest)
+	var refuse pbWriter
+	refuse.boolean(2, true)
+	ha.send(msgVoiceResponse, &refuse)
+	if err := result(t, done); err == nil {
+		t.Error("expected an error when Home Assistant refuses the pipeline")
+	}
+}
+
+func TestUDPAudioRequestIsRejected(t *testing.T) {
+	sat := newSatelliteForTest(t, &fakePlatform{})
+	ha := connectHA(t, sat)
+	done := startVoice(t, sat, ha, io.NopCloser(bytes.NewReader(nil)))
+	ha.expect(msgVoiceRequest)
+	var udp pbWriter
+	udp.uvarint(1, 12345)
+	ha.send(msgVoiceResponse, &udp)
+	if err := result(t, done); err == nil {
+		t.Error("expected an error for a UDP audio port")
+	}
+}
+
+func TestNoClient(t *testing.T) {
+	sat := newSatelliteForTest(t, &fakePlatform{})
+	err := sat.runVoice(io.NopCloser(bytes.NewReader(nil)))
+	if !errors.Is(err, errNoClient) {
+		t.Errorf("err = %v, want errNoClient", err)
+	}
+}
+
+func TestSecondSessionIsRefusedWhileBusy(t *testing.T) {
+	sat := newSatelliteForTest(t, &fakePlatform{})
+	ha := connectHA(t, sat)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	done := startVoice(t, sat, ha, pr)
+	ha.expect(msgVoiceRequest)
+
+	err := sat.runVoice(io.NopCloser(bytes.NewReader(nil)))
+	if !errors.Is(err, errVoiceBusy) {
+		t.Errorf("err = %v, want errVoiceBusy", err)
+	}
+	ha.conn.Close() // ends the first session
+	<-done
+}
+
+func TestPlaybackFailureIsReported(t *testing.T) {
+	plat := &fakePlatform{playErr: errors.New("no sound")}
+	sat := newSatelliteForTest(t, plat)
+	ha := connectHA(t, sat)
+	done := startVoice(t, sat, ha, io.NopCloser(bytes.NewReader(make([]byte, 64))))
+	acceptStart(t, ha)
+	readAudio(t, ha)
+	ha.send(msgVoiceEvent, eventFrame(evTTSEnd, "url", "http://x/y.mp3"))
+	finished, err := parseMessage(ha.expect(msgVoiceAnnounceFinished))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finished.boolean(1) {
+		t.Error("announce finished must report success = false after a playback error")
+	}
+	ha.send(msgVoiceEvent, eventFrame(evRunEnd))
+	if err := result(t, done); err != nil {
+		t.Fatalf("runVoice: %v", err)
+	}
+}

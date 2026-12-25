@@ -1,0 +1,102 @@
+package main
+
+import (
+	"math"
+)
+
+// Keys identify the entities towards Home Assistant. They are arbitrary but
+// must never change, or Home Assistant creates new entities.
+const (
+	ledEntityKey            uint32 = 0x4c454401
+	micMuteEntityKey        uint32 = 0x4c454402
+	volumeEntityKey         uint32 = 0x4c454403
+	wifiSignalEntityKey     uint32 = 0x4c454404
+	wakeCutoffEntityKey     uint32 = 0x4c454405
+	restartServiceEntityKey uint32 = 0x4c454406
+	restartDeviceEntityKey  uint32 = 0x4c454407
+)
+
+const (
+	wakeCutoffMin = 0.90
+	wakeCutoffMax = 0.99
+)
+
+// buildEntities lists what the satellite offers to Home Assistant.
+func (s *satellite) buildEntities() []entity {
+	return []entity{
+		selectEntity{
+			entityMeta: entityMeta{key: ledEntityKey, objectID: "led_pattern", name: "LED Pattern", icon: "mdi:led-strip-variant"},
+			options:    s.plat.LEDPatterns,
+			get:        s.plat.LED,
+			set:        s.plat.SetLED,
+		},
+		switchEntity{
+			entityMeta: entityMeta{key: micMuteEntityKey, objectID: "mic_mute", name: "Mic Mute", icon: "mdi:microphone-off"},
+			get:        s.mic.Muted,
+			set: func(mute bool) error {
+				s.mic.SetMuted(mute)
+				s.remember(func(st *persistedState) { st.MicMuted = mute })
+				s.log.Printf("microphone muted: %v", mute)
+				return nil
+			},
+		},
+		numberEntity{
+			entityMeta: entityMeta{key: volumeEntityKey, objectID: "volume", name: "Volume", icon: "mdi:volume-high"},
+			min:        0, max: 100, step: 1, unit: "%",
+			get: func() (float32, error) {
+				v, err := s.plat.Volume()
+				return float32(v), err
+			},
+			set: func(v float32) error {
+				percent := int(math.Round(float64(v)))
+				if err := s.plat.SetVolume(percent); err != nil {
+					return err
+				}
+				s.remember(func(st *persistedState) { st.Volume = &percent })
+				return nil
+			},
+		},
+		sensorEntity{
+			entityMeta:  entityMeta{key: wifiSignalEntityKey, objectID: "wifi_signal", name: "Wi-Fi Signal", icon: "mdi:wifi", category: categoryDiagnostic},
+			unit:        "dBm",
+			deviceClass: "signal_strength",
+			get: func() (float32, error) {
+				v, err := s.plat.WifiSignal()
+				return float32(v), err
+			},
+		},
+		numberEntity{
+			entityMeta: entityMeta{key: wakeCutoffEntityKey, objectID: "wake_word_cutoff", name: "Wake Word Cutoff", icon: "mdi:tune", category: categoryConfig},
+			min:        wakeCutoffMin, max: wakeCutoffMax, step: 0.01,
+			get: func() (float32, error) { return float32(s.mic.Cutoff()), nil },
+			set: func(v float32) error {
+				cutoff := math.Round(float64(v)*100) / 100
+				s.mic.SetCutoff(cutoff)
+				s.remember(func(st *persistedState) { st.WakeCutoff = &cutoff })
+				s.log.Printf("wake word cutoff: %.2f", cutoff)
+				return nil
+			},
+		},
+		buttonEntity{
+			entityMeta:  entityMeta{key: restartServiceEntityKey, objectID: "restart_echosat", name: "Restart Echosat", icon: "mdi:restart", category: categoryDiagnostic},
+			deviceClass: "restart",
+			press:       s.plat.RestartService,
+		},
+		buttonEntity{
+			entityMeta:  entityMeta{key: restartDeviceEntityKey, objectID: "restart_echo", name: "Restart Echo", icon: "mdi:restart-alert", category: categoryDiagnostic},
+			deviceClass: "restart",
+			press:       s.plat.RestartDevice,
+		},
+	}
+}
+
+// setLED switches the ring and tells the clients that watch states.
+func (s *satellite) setLED(pattern string) {
+	if err := s.plat.SetLED(pattern); err != nil {
+		s.log.Printf("led: %v", err)
+		return
+	}
+	if e := s.entityByKey(ledEntityKey); e != nil {
+		s.publish(e)
+	}
+}

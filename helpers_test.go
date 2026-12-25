@@ -1,0 +1,219 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"log"
+	"net"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+type fakePlatform struct {
+	mu      sync.Mutex
+	leds    []string
+	played  []string
+	paused  int
+	resumed int
+	playErr error
+	clock   []time.Time
+	current string
+
+	volume          int
+	volumeSet       []int
+	wifi            int
+	restartedSvc    int
+	restartedDevice int
+}
+
+func (p *fakePlatform) SetLED(pattern string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.leds = append(p.leds, pattern)
+	p.current = pattern
+	return nil
+}
+
+func (p *fakePlatform) PlayURL(_ context.Context, url string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.played = append(p.played, url)
+	return p.playErr
+}
+
+func (p *fakePlatform) PauseMusic() func() {
+	p.mu.Lock()
+	p.paused++
+	p.mu.Unlock()
+	return func() {
+		p.mu.Lock()
+		p.resumed++
+		p.mu.Unlock()
+	}
+}
+
+func (p *fakePlatform) snapshot() (leds, played []string, paused, resumed int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.leds...), append([]string(nil), p.played...), p.paused, p.resumed
+}
+
+type frame struct {
+	typ     int
+	payload []byte
+}
+
+// fakeHA is the Home Assistant side of a net.Pipe connected to a satellite.
+type fakeHA struct {
+	t      *testing.T
+	conn   net.Conn
+	frames chan frame
+}
+
+func newSatelliteForTest(t *testing.T, plat platform) *satellite {
+	t.Helper()
+	cfg := deviceConfig{name: "echo-test", friendlyName: "Echo Test", macAddress: "AA:BB:CC:DD:EE:FF", model: "test", version: "2026.11.0", serverInfo: "echosat test"}
+	store := newStateStore(filepath.Join(t.TempDir(), "state.json"), persistedState{})
+	return newSatellite(cfg, plat, newHubForTest(), store, "jarvis", log.New(io.Discard, "", 0))
+}
+
+// connectHA wires a fake Home Assistant to the satellite.
+func connectHA(t *testing.T, sat *satellite) *fakeHA {
+	t.Helper()
+	server, client := net.Pipe()
+	go sat.handle(server)
+	ha := &fakeHA{t: t, conn: client, frames: make(chan frame, 256)}
+	go func() {
+		r := bufio.NewReader(client)
+		for {
+			typ, payload, err := readFrame(r)
+			if err != nil {
+				close(ha.frames)
+				return
+			}
+			ha.frames <- frame{typ, payload}
+		}
+	}()
+	t.Cleanup(func() { client.Close() })
+	return ha
+}
+
+func (h *fakeHA) send(typ int, w *pbWriter) {
+	h.t.Helper()
+	var payload []byte
+	if w != nil {
+		payload = w.buf
+	}
+	if err := writeFrame(h.conn, typ, payload); err != nil {
+		h.t.Fatalf("send %d: %v", typ, err)
+	}
+}
+
+func (h *fakeHA) expect(typ int) []byte {
+	h.t.Helper()
+	select {
+	case f, ok := <-h.frames:
+		if !ok {
+			h.t.Fatalf("connection closed while waiting for message %d", typ)
+		}
+		if f.typ != typ {
+			h.t.Fatalf("got message %d, want %d", f.typ, typ)
+		}
+		return f.payload
+	case <-time.After(3 * time.Second):
+		h.t.Fatalf("timeout waiting for message %d", typ)
+	}
+	return nil
+}
+
+func (h *fakeHA) subscribeVoice() {
+	h.t.Helper()
+	var w pbWriter
+	w.boolean(1, true)
+	w.uvarint(2, subscribeAPIAudio)
+	h.send(msgSubscribeVoice, &w)
+	h.expect(msgGetTimeRequest) // a subscription asks Home Assistant for the time
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timeout waiting for %s", what)
+}
+
+func eventFrame(typ uint32, kv ...string) *pbWriter {
+	var w pbWriter
+	w.uvarint(1, uint64(typ))
+	for i := 0; i+1 < len(kv); i += 2 {
+		var d pbWriter
+		d.str(1, kv[i])
+		d.str(2, kv[i+1])
+		w.message(2, &d)
+	}
+	return &w
+}
+
+func timeAfter() <-chan time.Time { return time.After(3 * time.Second) }
+
+func (p *fakePlatform) SetClock(t time.Time) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.clock = append(p.clock, t)
+	return nil
+}
+
+var fakePatterns = []string{"off", "zzz_comets", "solid_red"}
+
+func (p *fakePlatform) LEDPatterns() ([]string, error) { return fakePatterns, nil }
+
+func (p *fakePlatform) LED() (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.current == "" {
+		return "off", nil
+	}
+	return p.current, nil
+}
+
+func (p *fakePlatform) Volume() (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.volume, nil
+}
+
+func (p *fakePlatform) SetVolume(percent int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.volume = percent
+	p.volumeSet = append(p.volumeSet, percent)
+	return nil
+}
+
+func (p *fakePlatform) WifiSignal() (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.wifi, nil
+}
+
+func (p *fakePlatform) RestartService() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.restartedSvc++
+	return nil
+}
+
+func (p *fakePlatform) RestartDevice() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.restartedDevice++
+	return nil
+}

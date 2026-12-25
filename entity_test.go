@@ -1,0 +1,252 @@
+package main
+
+import (
+	"context"
+	"math"
+	"testing"
+	"time"
+)
+
+func pressButton(key uint32) *pbWriter {
+	var w pbWriter
+	w.fixed32(1, key)
+	return &w
+}
+
+func switchCommand(key uint32, on bool) *pbWriter {
+	var w pbWriter
+	w.fixed32(1, key)
+	w.boolean(2, on)
+	return &w
+}
+
+func numberCommand(key uint32, v float32) *pbWriter {
+	var w pbWriter
+	w.fixed32(1, key)
+	w.float32(2, v)
+	return &w
+}
+
+func selectCommand(key uint32, state string) *pbWriter {
+	var w pbWriter
+	w.fixed32(1, key)
+	w.str(2, state)
+	return &w
+}
+
+// subscribeAndReadStates subscribes to states and returns the state payloads
+// by entity key.
+func subscribeAndReadStates(t *testing.T, sat *satellite, ha *fakeHA) map[uint32]pbMessage {
+	t.Helper()
+	ha.send(msgSubscribeStates, nil)
+	states := map[uint32]pbMessage{}
+	for i := 0; i < countStateful(sat); i++ {
+		f := <-ha.frames
+		m, err := parseMessage(f.payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		states[uint32(m.uvarint(1))] = m
+	}
+	return states
+}
+
+func countStateful(sat *satellite) int {
+	n := 0
+	for _, e := range sat.entities {
+		if msgType, _, _ := e.stateMessage(); msgType != 0 {
+			n++
+		}
+	}
+	return n
+}
+
+func nextState(t *testing.T, ha *fakeHA, msgType int) pbMessage {
+	t.Helper()
+	m, err := parseMessage(ha.expect(msgType))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestEntitiesAreListed(t *testing.T) {
+	sat := newSatelliteForTest(t, &fakePlatform{})
+	ha := connectHA(t, sat)
+	ha.send(msgListEntitiesRequest, nil)
+	want := []struct {
+		typ      int
+		objectID string
+	}{
+		{msgListEntitiesSelect, "led_pattern"},
+		{msgListEntitiesSwitch, "mic_mute"},
+		{msgListEntitiesNumber, "volume"},
+		{msgListEntitiesSensor, "wifi_signal"},
+		{msgListEntitiesNumber, "wake_word_cutoff"},
+		{msgListEntitiesButton, "restart_echosat"},
+		{msgListEntitiesButton, "restart_echo"},
+	}
+	for _, w := range want {
+		m, err := parseMessage(ha.expect(w.typ))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.str(1) != w.objectID {
+			t.Errorf("object_id = %q, want %q", m.str(1), w.objectID)
+		}
+	}
+	ha.expect(msgListEntitiesDone)
+}
+
+func TestKeysAreUnique(t *testing.T) {
+	sat := newSatelliteForTest(t, &fakePlatform{})
+	seen := map[uint32]bool{}
+	for _, e := range sat.entities {
+		if seen[e.entityKey()] {
+			t.Errorf("duplicate entity key %#x", e.entityKey())
+		}
+		seen[e.entityKey()] = true
+	}
+}
+
+func TestStatesAreReportedOnSubscribe(t *testing.T) {
+	plat := &fakePlatform{current: "zzz_comets", volume: 80, wifi: -59}
+	sat := newSatelliteForTest(t, plat)
+	ha := connectHA(t, sat)
+	states := subscribeAndReadStates(t, sat, ha)
+
+	if got := states[ledEntityKey].str(2); got != "zzz_comets" {
+		t.Errorf("led state = %q", got)
+	}
+	if states[micMuteEntityKey].boolean(2) {
+		t.Error("microphone must start unmuted")
+	}
+	if got := states[volumeEntityKey].float32(2); got != 80 {
+		t.Errorf("volume = %v, want 80", got)
+	}
+	if got := states[wifiSignalEntityKey].float32(2); got != -59 {
+		t.Errorf("wifi = %v, want -59", got)
+	}
+	if got := states[wakeCutoffEntityKey].float32(2); math.Abs(float64(got)-0.97) > 1e-6 {
+		t.Errorf("cutoff = %v, want 0.97", got)
+	}
+}
+
+func TestLEDCommandSwitchesRingAndReportsState(t *testing.T) {
+	plat := &fakePlatform{}
+	sat := newSatelliteForTest(t, plat)
+	ha := connectHA(t, sat)
+	subscribeAndReadStates(t, sat, ha)
+
+	ha.send(msgSelectCommand, selectCommand(ledEntityKey, "solid_red"))
+	if got := nextState(t, ha, msgSelectState).str(2); got != "solid_red" {
+		t.Errorf("reported state = %q, want solid_red", got)
+	}
+	if leds, _, _, _ := plat.snapshot(); len(leds) != 1 || leds[0] != "solid_red" {
+		t.Errorf("led patterns = %v, want [solid_red]", leds)
+	}
+}
+
+func TestInvalidCommandsAreIgnored(t *testing.T) {
+	plat := &fakePlatform{volume: 50}
+	sat := newSatelliteForTest(t, plat)
+	ha := connectHA(t, sat)
+
+	ha.send(msgSelectCommand, selectCommand(ledEntityKey, "rm -rf"))   // unknown pattern
+	ha.send(msgSelectCommand, selectCommand(ledEntityKey+100, "off"))  // unknown key
+	ha.send(msgNumberCommand, numberCommand(volumeEntityKey, 150))     // out of range
+	ha.send(msgSwitchCommand, switchCommand(ledEntityKey, true))       // wrong message type for the entity
+	ha.send(msgNumberCommand, numberCommand(wakeCutoffEntityKey, 0.5)) // out of range
+	ha.send(msgPingRequest, nil)
+	ha.expect(msgPingResponse) // all commands were processed before this
+	leds, _, _, _ := plat.snapshot()
+	if len(leds) != 0 || len(plat.volumeSet) != 0 || sat.mic.Cutoff() != 0.97 || sat.mic.Muted() {
+		t.Errorf("an invalid command had an effect: leds=%v volume=%v cutoff=%v muted=%v",
+			leds, plat.volumeSet, sat.mic.Cutoff(), sat.mic.Muted())
+	}
+}
+
+func TestMicMuteSwitch(t *testing.T) {
+	sat := newSatelliteForTest(t, &fakePlatform{})
+	ha := connectHA(t, sat)
+	subscribeAndReadStates(t, sat, ha)
+
+	ha.send(msgSwitchCommand, switchCommand(micMuteEntityKey, true))
+	if !nextState(t, ha, msgSwitchState).boolean(2) || !sat.mic.Muted() {
+		t.Error("microphone should be muted and reported as muted")
+	}
+	ha.send(msgSwitchCommand, switchCommand(micMuteEntityKey, false))
+	if nextState(t, ha, msgSwitchState).boolean(2) || sat.mic.Muted() {
+		t.Error("microphone should be unmuted again")
+	}
+}
+
+func TestVolumeNumber(t *testing.T) {
+	plat := &fakePlatform{volume: 100}
+	sat := newSatelliteForTest(t, plat)
+	ha := connectHA(t, sat)
+	subscribeAndReadStates(t, sat, ha)
+
+	ha.send(msgNumberCommand, numberCommand(volumeEntityKey, 42.4))
+	if got := nextState(t, ha, msgNumberState).float32(2); got != 42 {
+		t.Errorf("reported volume = %v, want 42", got)
+	}
+	if len(plat.volumeSet) != 1 || plat.volumeSet[0] != 42 {
+		t.Errorf("volume set = %v, want [42]", plat.volumeSet)
+	}
+}
+
+func TestWakeCutoffNumber(t *testing.T) {
+	sat := newSatelliteForTest(t, &fakePlatform{})
+	ha := connectHA(t, sat)
+	subscribeAndReadStates(t, sat, ha)
+
+	ha.send(msgNumberCommand, numberCommand(wakeCutoffEntityKey, 0.95))
+	nextState(t, ha, msgNumberState)
+	if got := sat.mic.Cutoff(); math.Abs(got-0.95) > 1e-9 {
+		t.Errorf("cutoff = %v, want 0.95", got)
+	}
+}
+
+func TestRestartButtons(t *testing.T) {
+	plat := &fakePlatform{}
+	sat := newSatelliteForTest(t, plat)
+	ha := connectHA(t, sat)
+
+	ha.send(msgButtonCommand, pressButton(restartServiceEntityKey))
+	ha.send(msgButtonCommand, pressButton(restartDeviceEntityKey))
+	ha.send(msgPingRequest, nil)
+	ha.expect(msgPingResponse) // buttons have no state, so the next frame is the ping reply
+	plat.mu.Lock()
+	defer plat.mu.Unlock()
+	if plat.restartedSvc != 1 || plat.restartedDevice != 1 {
+		t.Errorf("restarts: service %d, device %d, want 1 and 1", plat.restartedSvc, plat.restartedDevice)
+	}
+}
+
+func TestVoiceLEDChangesAreReported(t *testing.T) {
+	sat := newSatelliteForTest(t, &fakePlatform{})
+	ha := connectHA(t, sat)
+	subscribeAndReadStates(t, sat, ha)
+	sat.setLED("zzz_comets")
+	if got := nextState(t, ha, msgSelectState).str(2); got != "zzz_comets" {
+		t.Errorf("reported state = %q, want zzz_comets", got)
+	}
+}
+
+func TestSensorsAreRefreshed(t *testing.T) {
+	plat := &fakePlatform{wifi: -70}
+	sat := newSatelliteForTest(t, plat)
+	ha := connectHA(t, sat)
+	subscribeAndReadStates(t, sat, ha)
+
+	plat.mu.Lock()
+	plat.wifi = -81
+	plat.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go sat.refreshSensors(ctx, 20*time.Millisecond)
+	if got := nextState(t, ha, msgSensorState).float32(2); got != -81 {
+		t.Errorf("sensor = %v, want -81", got)
+	}
+}

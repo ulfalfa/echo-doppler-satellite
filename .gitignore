@@ -1,0 +1,8 @@
+bench/tflite-micro/
+bench/tf-frontend/
+bench/.zig/
+bench/obj/
+bench/*-arm
+bench/*.log
+bench/models/
+/echosat

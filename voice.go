@@ -1,0 +1,349 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"time"
+)
+
+// Voice assistant events (VoiceAssistantEvent in api.proto) sent by Home
+// Assistant while a pipeline runs.
+const (
+	evError        = 0
+	evRunStart     = 1
+	evRunEnd       = 2
+	evSTTStart     = 3
+	evSTTEnd       = 4
+	evIntentStart  = 5
+	evIntentEnd    = 6
+	evTTSStart     = 7
+	evTTSEnd       = 8
+	evSTTVADStart  = 11
+	evSTTVADEnd    = 12
+	evWakeRejected = 13
+)
+
+const (
+	msgVoiceAnnounceFinished = 120
+
+	audioChunkBytes = 1024
+	responseTimeout = 5 * time.Second
+	sessionTimeout  = 60 * time.Second
+
+	ledListening = "zzz_comets"
+	ledThinking  = "alexa_thinking"
+	ledSpeaking  = "active-talking"
+	ledError     = "error"
+	ledOff       = "off"
+)
+
+var (
+	errNoClient  = errors.New("no Home Assistant client subscribed to the voice assistant")
+	errVoiceBusy = errors.New("a voice session is already running")
+)
+
+type voiceEvent struct {
+	typ  uint32
+	data map[string]string
+}
+
+type voiceResponse struct {
+	port   uint32
+	failed bool
+}
+
+// voiceSession carries what Home Assistant sends back for one request.
+type voiceSession struct {
+	responses chan voiceResponse
+	events    chan voiceEvent
+
+	amu   sync.Mutex // guards ended and the audio frames sent to Home Assistant
+	ended bool       // the end-of-audio marker has been sent
+}
+
+func (c *clientConn) beginSession() (*voiceSession, error) {
+	c.smu.Lock()
+	defer c.smu.Unlock()
+	if c.sess != nil {
+		return nil, errVoiceBusy
+	}
+	c.sess = &voiceSession{
+		responses: make(chan voiceResponse, 1),
+		events:    make(chan voiceEvent, 32),
+	}
+	return c.sess, nil
+}
+
+func (c *clientConn) endSession(s *voiceSession) {
+	c.smu.Lock()
+	if c.sess == s {
+		c.sess = nil
+	}
+	c.smu.Unlock()
+}
+
+func (c *clientConn) session() *voiceSession {
+	c.smu.Lock()
+	defer c.smu.Unlock()
+	return c.sess
+}
+
+func (c *clientConn) deliverResponse(payload []byte) error {
+	m, err := parseMessage(payload)
+	if err != nil {
+		return fmt.Errorf("parse voice response: %w", err)
+	}
+	s := c.session()
+	if s == nil {
+		c.sat.log.Printf("voice: response without running session ignored")
+		return nil
+	}
+	select {
+	case s.responses <- voiceResponse{port: uint32(m.uvarint(1)), failed: m.boolean(2)}:
+	default:
+	}
+	return nil
+}
+
+func (c *clientConn) deliverEvent(payload []byte) error {
+	fields, err := parseFields(payload)
+	if err != nil {
+		return fmt.Errorf("parse voice event: %w", err)
+	}
+	ev := voiceEvent{data: map[string]string{}}
+	for _, f := range fields {
+		switch f.num {
+		case 1:
+			ev.typ = uint32(f.u)
+		case 2:
+			d, err := parseMessage(f.b)
+			if err != nil {
+				return fmt.Errorf("parse voice event data: %w", err)
+			}
+			ev.data[d.str(1)] = d.str(2)
+		}
+	}
+	s := c.session()
+	if s == nil {
+		c.sat.log.Printf("voice: event %d without running session ignored", ev.typ)
+		return nil
+	}
+	select {
+	case s.events <- ev:
+	default:
+		c.sat.log.Printf("voice: event queue full, dropping event %d", ev.typ)
+	}
+	return nil
+}
+
+func (c *clientConn) sendVoiceStart(wakeWord string) error {
+	var settings pbWriter
+	settings.float32(3, 1.0) // volume_multiplier
+	var w pbWriter
+	w.boolean(1, true) // start
+	w.message(4, &settings)
+	w.str(5, wakeWord)
+	return c.send(msgVoiceRequest, &w)
+}
+
+func (c *clientConn) sendAudio(data []byte, end bool) error {
+	var w pbWriter
+	w.bytes(1, data)
+	w.boolean(2, end)
+	return c.send(msgVoiceAudio, &w)
+}
+
+func (c *clientConn) sendAnnounceFinished(success bool) error {
+	var w pbWriter
+	w.boolean(1, success)
+	return c.send(msgVoiceAnnounceFinished, &w)
+}
+
+// sendAudioChunk forwards microphone data unless the audio already ended.
+func (c *clientConn) sendAudioChunk(s *voiceSession, data []byte) error {
+	s.amu.Lock()
+	defer s.amu.Unlock()
+	if s.ended {
+		return nil
+	}
+	return c.sendAudio(data, false)
+}
+
+// endAudio sends the end marker exactly once; later chunks are dropped.
+func (c *clientConn) endAudio(s *voiceSession) error {
+	s.amu.Lock()
+	defer s.amu.Unlock()
+	if s.ended {
+		return nil
+	}
+	s.ended = true
+	return c.sendAudio(nil, true)
+}
+
+// streamAudio forwards microphone audio to Home Assistant until the source
+// ends or the audio was ended elsewhere (see endAudio).
+func (c *clientConn) streamAudio(s *voiceSession, audio io.Reader) error {
+	buf := make([]byte, audioChunkBytes)
+	for {
+		n, err := audio.Read(buf)
+		if n > 0 {
+			if serr := c.sendAudioChunk(s, buf[:n]); serr != nil {
+				return serr
+			}
+		}
+		if err != nil {
+			if serr := c.endAudio(s); serr != nil {
+				return serr
+			}
+			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
+				return nil
+			}
+			return fmt.Errorf("read microphone audio: %w", err)
+		}
+	}
+}
+
+func (s *satellite) startVoice() (*clientConn, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active == nil {
+		return nil, errNoClient
+	}
+	if s.busy {
+		return nil, errVoiceBusy
+	}
+	s.busy = true
+	return s.active, nil
+}
+
+func (s *satellite) finishVoice() {
+	s.mu.Lock()
+	s.busy = false
+	s.mu.Unlock()
+}
+
+// runVoice handles one wake-word event: it asks Home Assistant to start a
+// pipeline, streams the microphone audio, follows the events and plays the
+// spoken answer. It closes audio before returning.
+func (s *satellite) runVoice(audio io.ReadCloser) error {
+	defer audio.Close()
+	c, err := s.startVoice()
+	if err != nil {
+		return err
+	}
+	defer s.finishVoice()
+	sess, err := c.beginSession()
+	if err != nil {
+		return err
+	}
+	defer c.endSession(sess)
+	defer s.setLED(ledOff)
+
+	s.setLED(ledListening)
+	if err := c.sendVoiceStart(s.wakeWord); err != nil {
+		return fmt.Errorf("start voice pipeline: %w", err)
+	}
+	select {
+	case resp := <-sess.responses:
+		if resp.failed {
+			return errors.New("home assistant refused to start the voice pipeline")
+		}
+		if resp.port != 0 {
+			return fmt.Errorf("home assistant asked for UDP audio on port %d, which is not supported", resp.port)
+		}
+	case <-time.After(responseTimeout):
+		return errors.New("home assistant did not answer the voice start request")
+	}
+
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	stopAudio := func() { stopOnce.Do(func() { close(stop) }) }
+	audioDone := make(chan error, 1)
+	go func() { audioDone <- c.streamAudio(sess, audio) }()
+	go func() {
+		<-stop
+		if err := c.endAudio(sess); err != nil {
+			s.log.Printf("voice: end audio: %v", err)
+		}
+	}()
+	defer func() {
+		stopAudio()
+		audio.Close() // unblocks a pending read
+		if err := <-audioDone; err != nil {
+			s.log.Printf("voice: audio stream: %v", err)
+		}
+	}()
+
+	return s.followEvents(c, sess, stopAudio)
+}
+
+func (s *satellite) followEvents(c *clientConn, sess *voiceSession, stopAudio func()) error {
+	timeout := time.NewTimer(sessionTimeout)
+	defer timeout.Stop()
+	for {
+		select {
+		case ev := <-sess.events:
+			done, err := s.handleEvent(c, ev, stopAudio)
+			if err != nil || done {
+				return err
+			}
+		case <-timeout.C:
+			return errors.New("voice session timed out")
+		}
+	}
+}
+
+// handleEvent reports done when the pipeline run has ended.
+func (s *satellite) handleEvent(c *clientConn, ev voiceEvent, stopAudio func()) (done bool, err error) {
+	s.log.Printf("voice: event %d %v", ev.typ, ev.data)
+	switch ev.typ {
+	case evRunStart:
+		s.log.Printf("voice: pipeline started")
+	case evSTTVADEnd:
+		s.log.Printf("voice: end of speech detected")
+		stopAudio()
+	case evSTTEnd:
+		s.log.Printf("voice: heard %q", ev.data["text"])
+		s.setLED(ledThinking)
+	case evIntentEnd:
+		s.log.Printf("voice: answer %q", ev.data["speech"])
+	case evWakeRejected:
+		s.log.Printf("voice: wake word rejected by home assistant")
+	case evTTSEnd:
+		stopAudio()
+		if url := ev.data["url"]; url != "" {
+			s.setLED(ledSpeaking)
+			s.speak(c, url)
+		} else {
+			s.log.Printf("voice: tts end without url: %v", ev.data)
+		}
+	case evError:
+		stopAudio()
+		s.setLED(ledError)
+		time.Sleep(time.Second)
+		return true, fmt.Errorf("assist error %s: %s", ev.data["code"], ev.data["message"])
+	case evRunEnd:
+		return true, nil
+	}
+	return false, nil
+}
+
+// speak plays the answer and tells Home Assistant when it is finished.
+func (s *satellite) speak(c *clientConn, url string) {
+	resume := s.plat.PauseMusic()
+	defer resume()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	success := true
+	if err := s.plat.PlayURL(ctx, url); err != nil {
+		s.log.Printf("voice: play answer: %v", err)
+		success = false
+	}
+	if err := c.sendAnnounceFinished(success); err != nil {
+		s.log.Printf("voice: report playback end: %v", err)
+	}
+}
