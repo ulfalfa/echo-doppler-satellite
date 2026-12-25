@@ -14,9 +14,9 @@ import (
 )
 
 const (
-	version            = "0.2.0"
-	sensorInterval     = 30 * time.Second
-	muteButtonInterval = time.Second
+	version        = "0.2.0"
+	sensorInterval = 30 * time.Second
+	deviceInterval = time.Second
 )
 
 func main() {
@@ -61,6 +61,9 @@ func main() {
 	if err != nil {
 		logger.Printf("state not restored, starting with defaults: %v", err)
 	}
+	if err := plat.NormalizeSink(); err != nil {
+		logger.Printf("sink volume not normalized, the device volume is attenuated twice: %v", err)
+	}
 	mic := newMicHub(logger, *wakeCutoff)
 	restoreState(saved, plat, mic, logger)
 	sat := newSatellite(cfg, plat, mic, newStateStore(*statePath, saved), *wakeWord, logger)
@@ -92,7 +95,8 @@ func main() {
 	go func() { errc <- sat.serve(apiLn) }()
 	go func() { errc <- sat.serveWake(wakeLn) }()
 	go sat.refreshSensors(ctx, sensorInterval)
-	go sat.watchMuteButton(ctx, muteButtonInterval)
+	go sat.watchMuteButton(ctx, deviceInterval)
+	go sat.watchVolume(ctx, deviceInterval)
 	select {
 	case err := <-errc:
 		stop()

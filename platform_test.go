@@ -55,27 +55,6 @@ func TestDownloadRejectsOversizedAnswer(t *testing.T) {
 	}
 }
 
-const pactlListing = `Sink #0
-	State: RUNNING
-	Name: other-sink
-	Volume: 0: 30% 1: 30%
-Sink #1
-	Name: lab126-sink
-	Mute: no
-	Volume: 0:  64% 1:  64%
-	Base Volume: 100%
-`
-
-func TestParseSinkVolume(t *testing.T) {
-	got, err := parseSinkVolume(pactlListing, "lab126-sink")
-	if err != nil || got != 64 {
-		t.Errorf("volume = %d, err = %v, want 64", got, err)
-	}
-	if _, err := parseSinkVolume(pactlListing, "missing"); err == nil {
-		t.Error("unknown sink must be an error")
-	}
-}
-
 const procWireless = `Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE
  face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22
  wlan0: 0000   51.  -59.  -256        0      0      0      0      0        0

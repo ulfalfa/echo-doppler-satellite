@@ -57,11 +57,7 @@ const (
 )
 
 func (p echoPlatform) SetLED(pattern string) error {
-	cmd := exec.Command("/usr/local/bin/lipc-set-prop", "com.doppler.ledd", "Pattern", pattern)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("set led pattern %q: %w: %s", pattern, err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	return lipcSet("com.doppler.ledd", "Pattern", pattern)
 }
 
 // PlayURL downloads the answer first: the Echo's mpg123 cannot open https
@@ -86,11 +82,7 @@ func (p echoPlatform) LEDPatterns() ([]string, error) {
 }
 
 func (p echoPlatform) LED() (string, error) {
-	out, err := exec.Command("/usr/local/bin/lipc-get-prop", "com.doppler.ledd", "Pattern").Output()
-	if err != nil {
-		return "", fmt.Errorf("read led pattern: %w", err)
-	}
-	return strings.TrimSpace(string(out)), nil
+	return lipcGet("com.doppler.ledd", "Pattern")
 }
 
 func (p echoPlatform) PlayURL(ctx context.Context, url string) error {
@@ -176,41 +168,30 @@ func (p echoPlatform) pactl(args ...string) ([]byte, error) {
 	return out, nil
 }
 
+// Volume is the device volume that the volume ring changes (audiod's
+// MainVolume, 0..100). It multiplies with the PulseAudio sink volume, which
+// NormalizeSink keeps at 100 %.
 func (p echoPlatform) Volume() (int, error) {
-	out, err := p.pactl("list", "sinks")
+	out, err := lipcGet("com.doppler.audiod", "MainVolume")
 	if err != nil {
 		return 0, err
 	}
-	return parseSinkVolume(string(out), pulseSink)
+	v, err := strconv.Atoi(out)
+	if err != nil {
+		return 0, fmt.Errorf("parse main volume %q: %w", out, err)
+	}
+	return v, nil
 }
 
 func (p echoPlatform) SetVolume(percent int) error {
-	_, err := p.pactl("set-sink-volume", pulseSink, strconv.Itoa(percent)+"%")
-	return err
+	return lipcSet("com.doppler.audiod", "MainVolume", strconv.Itoa(percent))
 }
 
-// parseSinkVolume reads the volume of the named sink from `pactl list sinks`.
-func parseSinkVolume(listing, sink string) (int, error) {
-	inSink := false
-	for _, line := range strings.Split(listing, "\n") {
-		line = strings.TrimSpace(line)
-		if name, ok := strings.CutPrefix(line, "Name:"); ok {
-			inSink = strings.TrimSpace(name) == sink
-		}
-		if !inSink || !strings.HasPrefix(line, "Volume:") {
-			continue
-		}
-		for _, field := range strings.Fields(line) {
-			if pct, ok := strings.CutSuffix(field, "%"); ok {
-				v, err := strconv.Atoi(pct)
-				if err != nil {
-					return 0, fmt.Errorf("parse volume %q: %w", field, err)
-				}
-				return v, nil
-			}
-		}
-	}
-	return 0, fmt.Errorf("no volume found for sink %s in pactl output", sink)
+// NormalizeSink sets the PulseAudio sink to full volume, so that the device
+// volume is the only attenuation.
+func (p echoPlatform) NormalizeSink() error {
+	_, err := p.pactl("set-sink-volume", pulseSink, "100%")
+	return err
 }
 
 func (p echoPlatform) WifiSignal() (int, error) {
@@ -256,11 +237,11 @@ func detached(script string) error {
 }
 
 func (p echoPlatform) MuteButton() (bool, error) {
-	out, err := exec.Command("/usr/local/bin/lipc-get-prop", "com.doppler.buttond", "muteState").Output()
+	out, err := lipcGet("com.doppler.buttond", "muteState")
 	if err != nil {
-		return false, fmt.Errorf("read mute button state: %w", err)
+		return false, err
 	}
-	return parseMuteState(string(out))
+	return parseMuteState(out)
 }
 
 // parseMuteState reads buttond's muteState: the Echo reports 7 while the
@@ -272,4 +253,20 @@ func parseMuteState(out string) (bool, error) {
 		return false, fmt.Errorf("parse mute state %q: %w", strings.TrimSpace(out), err)
 	}
 	return v&1 == 0, nil
+}
+
+// lipcGet and lipcSet access the properties of the Echo's own services.
+func lipcGet(service, property string) (string, error) {
+	out, err := exec.Command("/usr/local/bin/lipc-get-prop", service, property).Output()
+	if err != nil {
+		return "", fmt.Errorf("read %s %s: %w", service, property, err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func lipcSet(service, property, value string) error {
+	if out, err := exec.Command("/usr/local/bin/lipc-set-prop", service, property, value).CombinedOutput(); err != nil {
+		return fmt.Errorf("set %s %s to %q: %w: %s", service, property, value, err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }

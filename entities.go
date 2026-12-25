@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log"
 	"math"
 	"time"
 )
@@ -106,28 +107,28 @@ func (s *satellite) setLED(pattern string) {
 	}
 }
 
-// watchMuteButton follows the mute button on the device. Pressing it is
-// treated like switching the entity: it overrides what Home Assistant set.
-// Software cannot release the button, so while it is active the entity stays on.
-func (s *satellite) watchMuteButton(ctx context.Context, interval time.Duration) {
+// pollChanges reads a value every interval and reports the first reading and
+// every change to onChange. A read error is logged once per distinct message
+// instead of at every interval.
+func pollChanges[T comparable](ctx context.Context, interval time.Duration, logger *log.Logger, what string,
+	read func() (T, error), onChange func(value T, first bool)) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	known := false
-	var last bool
+	var last T
 	var lastErr string
 	for {
-		hw, err := s.plat.MuteButton()
+		v, err := read()
 		switch {
 		case err != nil:
-			// report a failure once instead of every interval
 			if msg := err.Error(); msg != lastErr {
-				s.log.Printf("mute button: %v", msg)
+				logger.Printf("%s: %v", what, msg)
 				lastErr = msg
 			}
-		case !known || hw != last:
+		case !known || v != last:
 			lastErr = ""
-			s.muteButtonChanged(hw, known)
-			known, last = true, hw
+			onChange(v, !known)
+			known, last = true, v
 		default:
 			lastErr = ""
 		}
@@ -137,6 +138,15 @@ func (s *satellite) watchMuteButton(ctx context.Context, interval time.Duration)
 		case <-ticker.C:
 		}
 	}
+}
+
+// watchMuteButton follows the mute button on the device. Pressing it is
+// treated like switching the entity: it overrides what Home Assistant set.
+// Software cannot release the button, so while it is active the entity stays on.
+func (s *satellite) watchMuteButton(ctx context.Context, interval time.Duration) {
+	pollChanges(ctx, interval, s.log, "mute button", s.plat.MuteButton, func(muted, first bool) {
+		s.muteButtonChanged(muted, !first)
+	})
 }
 
 // muteButtonChanged applies a new button state; after the first reading a
@@ -157,4 +167,19 @@ func (s *satellite) muteButtonChanged(muted, pressed bool) {
 	if e := s.entityByKey(micMuteEntityKey); e != nil {
 		s.publish(e)
 	}
+}
+
+// watchVolume follows the volume ring on the device, which changes the same
+// volume as the entity.
+func (s *satellite) watchVolume(ctx context.Context, interval time.Duration) {
+	pollChanges(ctx, interval, s.log, "volume", s.plat.Volume, func(volume int, first bool) {
+		if first {
+			return // Home Assistant reads the state when it subscribes
+		}
+		s.remember(func(st *persistedState) { st.Volume = &volume })
+		s.log.Printf("volume changed on the device: %d", volume)
+		if e := s.entityByKey(volumeEntityKey); e != nil {
+			s.publish(e)
+		}
+	})
 }
