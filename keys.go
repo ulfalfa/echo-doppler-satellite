@@ -93,6 +93,9 @@ func (s *satellite) actionButton(kind string) {
 	if kind != eventPress {
 		return
 	}
+	if s.timers.stopRinging() {
+		return
+	}
 	if s.stopVoice() {
 		s.log.Printf("action button: voice session stopped")
 		return

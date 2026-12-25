@@ -14,6 +14,7 @@ type ringPriority int
 
 const (
 	ringBase    ringPriority = iota // the light entity: what the ring shows when nothing happens
+	ringTimer                       // the countdown of a timer, and its alarm
 	ringSession                     // a voice session: listening, thinking, speaking
 	ringNotice                      // a short answer to something the user just did, such as the volume
 )

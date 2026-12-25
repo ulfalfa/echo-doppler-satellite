@@ -143,6 +143,8 @@ func main() {
 	}
 	go func() { errc <- sat.serve(apiLn) }()
 	go func() { errc <- sat.serveWake(wakeLn) }()
+	sat.timers.openSink = openPaplay(*pulse, sinkLatencyMS)
+	go sat.timers.run(ctx)
 	go sat.refreshSensors(ctx, sensorInterval)
 	go sat.watchMuteButton(ctx, deviceInterval)
 	if *buttonDevice != "" {

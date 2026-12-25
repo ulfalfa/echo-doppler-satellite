@@ -61,6 +61,7 @@ const (
 const (
 	featureVoiceAssistant    = 1 << 0
 	featureAPIAudio          = 1 << 2
+	featureTimers            = 1 << 3
 	featureAnnounce          = 1 << 4
 	featureStartConversation = 1 << 5
 )
@@ -94,6 +95,7 @@ type satellite struct {
 	light     *lightController
 	session   *ringClaim // what a voice session shows on the ring
 	notice    *ringClaim // a short answer to something the user did
+	timers    *timerSet
 
 	// onVolume and musicLevel connect the satellite to a music player, if any.
 	onVolume   func(volume int)
@@ -113,6 +115,8 @@ func newSatellite(cfg deviceConfig, plat platform, mic *micHub, dets *detectors,
 	s.light = newLightController(ring.Claim(ringBase), ring.Patterns)
 	s.session = ring.Claim(ringSession)
 	s.notice = ring.Claim(ringNotice)
+	s.timers = newTimerSet(ring.Claim(ringTimer), logger, time.Now)
+	s.timers.duck = s.setMusicLevel
 	s.entities = s.buildEntities()
 	return s
 }
@@ -245,6 +249,8 @@ func (c *clientConn) dispatch(typ int, payload []byte) (done bool, err error) {
 		return false, c.setVoiceConfig(payload)
 	case msgAnnounceRequest:
 		return false, c.announce(payload)
+	case msgTimerEvent:
+		return false, c.sat.timers.handle(payload)
 	case msgGetTimeResponse:
 		return false, c.setClockFrom(payload)
 	case msgVoiceResponse:
@@ -267,7 +273,7 @@ func (c *clientConn) deviceInfo() *pbWriter {
 	w.str(6, cfg.model)
 	w.str(12, "Amazon")
 	w.str(13, cfg.friendlyName)
-	w.uvarint(17, featureVoiceAssistant|featureAPIAudio|featureAnnounce|featureStartConversation)
+	w.uvarint(17, featureVoiceAssistant|featureAPIAudio|featureTimers|featureAnnounce|featureStartConversation)
 	return &w
 }
 

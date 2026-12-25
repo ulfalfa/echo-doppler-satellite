@@ -231,6 +231,7 @@ type activeSession struct {
 // listening or thinking a new one is refused; once the answer is being
 // spoken it is interrupted and the new one starts after it has ended.
 func (s *satellite) startVoice() (*clientConn, *activeSession, context.Context, error) {
+	s.timers.stopRinging() // whoever speaks to the device has heard the alarm
 	s.mu.Lock()
 	if s.active == nil {
 		s.mu.Unlock()
