@@ -24,14 +24,20 @@ func (s *satellite) serveWake(ln net.Listener) error {
 			return fmt.Errorf("accept wake connection: %w", err)
 		}
 		s.log.Printf("wake: %s detected", s.wakeWord)
-		sub := s.mic.subscribe()
 		go discardUntilClosed(conn)
-		go func() {
-			if err := s.runVoice(sub); err != nil {
-				s.log.Printf("voice: %v", err)
-			}
-		}()
+		s.startVoiceSession()
 	}
+}
+
+// startVoiceSession streams the microphone to Home Assistant in the
+// background, as after a wake word or a press of the action button.
+func (s *satellite) startVoiceSession() {
+	sub := s.mic.subscribe()
+	go func() {
+		if err := s.runVoice(sub); err != nil {
+			s.log.Printf("voice: %v", err)
+		}
+	}()
 }
 
 // discardUntilClosed reads and drops what the detector sends, so that it

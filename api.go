@@ -38,6 +38,8 @@ const (
 	msgSelectCommand       = 54
 	msgListEntitiesButton  = 61
 	msgButtonCommand       = 62
+	msgListEntitiesEvent   = 107
+	msgEvent               = 108
 	msgSubscribeStates     = 20
 	msgSubscribeLogs       = 28
 	msgSubscribeServices   = 34

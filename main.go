@@ -33,6 +33,7 @@ func main() {
 	detector := flag.String("detector", "", "wake word detector program; it gets the -detector-arg values followed by host and port of the wake listener")
 	var detectorArgs stringList
 	flag.Var(&detectorArgs, "detector-arg", "argument for the detector program (repeatable)")
+	buttonDevice := flag.String("button-device", "/dev/input/event0", "input device of the action button; empty disables it")
 	statePath := flag.String("state", "", "file that keeps microphone mute, wake word cutoff and volume across restarts")
 	wakeCutoff := flag.Float64("wake-cutoff", 0.97, "initial detection threshold; passed to the detector after the -detector-arg values")
 	flag.Parse()
@@ -96,6 +97,17 @@ func main() {
 	go func() { errc <- sat.serveWake(wakeLn) }()
 	go sat.refreshSensors(ctx, sensorInterval)
 	go sat.watchMuteButton(ctx, deviceInterval)
+	if *buttonDevice != "" {
+		if f, err := os.Open(*buttonDevice); err != nil {
+			logger.Printf("action button unavailable: %v", err)
+		} else {
+			go func() {
+				<-ctx.Done()
+				f.Close() // unblocks the read
+			}()
+			go sat.watchActionButton(f)
+		}
+	}
 	go sat.watchVolume(ctx, deviceInterval)
 	select {
 	case err := <-errc:

@@ -17,6 +17,7 @@ const (
 	wakeCutoffEntityKey     uint32 = 0x4c454405
 	restartServiceEntityKey uint32 = 0x4c454406
 	restartDeviceEntityKey  uint32 = 0x4c454407
+	actionButtonEntityKey   uint32 = 0x4c454408
 )
 
 const (
@@ -88,6 +89,11 @@ func (s *satellite) buildEntities() []entity {
 			entityMeta:  entityMeta{key: restartDeviceEntityKey, objectID: "restart_echo", name: "Restart Echo", icon: "mdi:restart-alert", category: categoryDiagnostic},
 			deviceClass: "restart",
 			press:       s.plat.RestartDevice,
+		},
+		eventEntity{
+			entityMeta:  entityMeta{key: actionButtonEntityKey, objectID: "action_button", name: "Action Button", icon: "mdi:gesture-tap-button"},
+			deviceClass: "button",
+			eventTypes:  []string{eventPress, eventLongPress},
 		},
 	}
 }

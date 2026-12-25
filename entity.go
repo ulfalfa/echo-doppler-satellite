@@ -208,6 +208,42 @@ func (e buttonEntity) commandType() int { return msgButtonCommand }
 
 func (e buttonEntity) command(pbMessage) error { return e.press() }
 
+// eventEntity reports things that happen (a button press) instead of a state.
+type eventEntity struct {
+	entityMeta
+	deviceClass string
+	eventTypes  []string
+}
+
+func (e eventEntity) listMessage() (int, *pbWriter, error) {
+	var w pbWriter
+	e.writeHeader(&w)
+	w.uvarint(7, e.category)
+	w.str(8, e.deviceClass)
+	for _, t := range e.eventTypes {
+		w.str(9, t)
+	}
+	return msgListEntitiesEvent, &w, nil
+}
+
+func (e eventEntity) stateMessage() (int, *pbWriter, error) { return 0, nil, nil }
+
+func (e eventEntity) commandType() int { return 0 }
+
+func (e eventEntity) command(pbMessage) error { return fmt.Errorf("event cannot be controlled") }
+
+// fireEvent tells every client that watches states about an event.
+func (s *satellite) fireEvent(key uint32, eventType string) {
+	var w pbWriter
+	w.fixed32(1, key)
+	w.str(2, eventType)
+	for _, c := range s.watchers() {
+		if err := c.send(msgEvent, &w); err != nil {
+			s.log.Printf("event %q: report to %s: %v", eventType, c.conn.RemoteAddr(), err)
+		}
+	}
+}
+
 func contains(list []string, s string) bool {
 	for _, e := range list {
 		if e == s {

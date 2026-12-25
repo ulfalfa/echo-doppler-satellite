@@ -85,6 +85,7 @@ func TestEntitiesAreListed(t *testing.T) {
 		{msgListEntitiesNumber, "wake_word_cutoff"},
 		{msgListEntitiesButton, "restart_echosat"},
 		{msgListEntitiesButton, "restart_echo"},
+		{msgListEntitiesEvent, "action_button"},
 	}
 	for _, w := range want {
 		m, err := parseMessage(ha.expect(w.typ))
