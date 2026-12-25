@@ -425,3 +425,24 @@ func TestDriverTakeoverWithoutHardwareSupportIsFine(t *testing.T) {
 		t.Errorf("takeover: %v", err)
 	}
 }
+
+func TestATimedClaimRunsOutAndWhatIsBelowComesBack(t *testing.T) {
+	d, rec := newTestDriver(mapPatterns{})
+	runDriver(t, d)
+	base, notice := d.Claim(ringBase), d.Claim(ringNotice)
+	base.Show(solidContent(Color{0, 0, 255}))
+	waitLast(t, rec, fill(Color{0, 0, 255}))
+	notice.ShowFor(frameContent(fill(Color{255, 0, 0})), 80*time.Millisecond)
+	waitLast(t, rec, fill(Color{255, 0, 0}))
+	waitLast(t, rec, fill(Color{0, 0, 255}))
+}
+
+func TestANoticeSitsAboveASessionPattern(t *testing.T) {
+	d, _ := newTestDriver(mapPatterns{"p": {loop: []animStep{{minStep, fill(Color{0, 255, 0})}}}})
+	session, notice := d.Claim(ringSession), d.Claim(ringNotice)
+	session.Show(patternContent("p", 1))
+	notice.ShowFor(frameContent(fill(Color{255, 0, 0})), time.Minute)
+	if top, _ := d.top(); top != notice {
+		t.Error("a notice must be shown over a session pattern")
+	}
+}

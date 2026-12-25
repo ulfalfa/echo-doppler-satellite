@@ -95,6 +95,7 @@ type satellite struct {
 	ring      *ringDriver
 	light     *lightController
 	session   *ringClaim // what a voice session shows on the ring
+	notice    *ringClaim // a short answer to something the user did
 
 	// onVolume and musicLevel connect the satellite to a music player, if any.
 	onVolume   func(volume int)
@@ -113,6 +114,7 @@ func newSatellite(cfg deviceConfig, plat platform, mic *micHub, dets *detectors,
 	s := &satellite{cfg: cfg, plat: plat, mic: mic, detectors: dets, ring: ring, store: store, log: logger, watching: map[*clientConn]struct{}{}}
 	s.light = newLightController(ring.Claim(ringBase), ring.Patterns)
 	s.session = ring.Claim(ringSession)
+	s.notice = ring.Claim(ringNotice)
 	s.entities = s.buildEntities()
 	return s
 }

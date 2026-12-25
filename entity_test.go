@@ -272,3 +272,42 @@ func TestSensorsAreRefreshed(t *testing.T) {
 		t.Errorf("sensor = %v, want -81", got)
 	}
 }
+
+func TestVolumeBarFillsTheRingFromPositionZero(t *testing.T) {
+	white := func(v byte) Color { return Color{v, v, v} }
+	empty := volumeBar(0)
+	if empty[0] != white(0) || empty[10] != white(0) || empty[11] != white(255) {
+		t.Errorf("volume 0 = %v, want only the start marker lit", empty)
+	}
+	full := volumeBar(100)
+	for i := 0; i < ringSegments; i++ {
+		if full[i] != white(255) {
+			t.Errorf("volume 100: LED %d = %v, want lit", i, full[i])
+		}
+	}
+	half := volumeBar(50) // 5.5 of the 11 LEDs
+	if half[4] != white(255) || half[5] != white(128) || half[6] != white(0) || half[11] != white(255) {
+		t.Errorf("volume 50 = %v", half)
+	}
+	if volumeBar(-5) != volumeBar(0) || volumeBar(500) != volumeBar(100) {
+		t.Error("a volume outside 0..100 must be limited")
+	}
+}
+
+func TestTheRingShowsAVolumeChangeAboveEverything(t *testing.T) {
+	plat := &fakePlatform{volume: 20}
+	sat := newSatelliteForTest(t, plat)
+	sat.setLED("zzz_comets") // a voice session is on
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go sat.watchVolume(ctx, 5*time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
+	plat.mu.Lock()
+	plat.volume = 60 // the ring was turned
+	plat.mu.Unlock()
+	waitFor(t, "the volume bar", func() bool {
+		top, _ := sat.ring.top()
+		c, _ := top.get()
+		return top == sat.notice && c.hasFrame && c.frame == volumeBar(60)
+	})
+}

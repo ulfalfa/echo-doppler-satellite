@@ -262,6 +262,7 @@ func (s *satellite) watchVolume(ctx context.Context, interval time.Duration) {
 		}
 		s.remember(func(st *persistedState) { st.Volume = &volume })
 		s.log.Printf("volume changed on the device: %d", volume)
+		s.showVolume(volume)
 		if s.onVolume != nil {
 			s.onVolume(volume)
 		}
@@ -269,4 +270,26 @@ func (s *satellite) watchVolume(ctx context.Context, interval time.Duration) {
 			s.publish(e)
 		}
 	})
+}
+
+const volumeBarDuration = 1500 * time.Millisecond
+
+// volumeBar is the picture of a volume: a white bar that fills the ring from
+// position 0 clockwise, with the LED before it always lit as the start. The
+// last LED of the bar fades with the fraction, so small steps are visible.
+func volumeBar(volume int) ringFrame {
+	const barLEDs = ringSegments - 1
+	level := float64(min(100, max(0, volume))) / 100 * barLEDs
+	var f ringFrame
+	for i := 0; i < barLEDs; i++ {
+		v := toByte(min(1, max(0, level-float64(i))))
+		f[i] = Color{v, v, v}
+	}
+	f[ringSegments-1] = Color{255, 255, 255}
+	return f
+}
+
+// showVolume lets the ring answer a change of the volume for a moment.
+func (s *satellite) showVolume(volume int) {
+	s.notice.ShowFor(frameContent(volumeBar(volume)), volumeBarDuration)
 }
