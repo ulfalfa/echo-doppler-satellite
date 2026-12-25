@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	version        = "0.2.0"
-	sensorInterval = 30 * time.Second
+	version            = "0.2.0"
+	sensorInterval     = 30 * time.Second
+	muteButtonInterval = time.Second
 )
 
 func main() {
@@ -91,6 +92,7 @@ func main() {
 	go func() { errc <- sat.serve(apiLn) }()
 	go func() { errc <- sat.serveWake(wakeLn) }()
 	go sat.refreshSensors(ctx, sensorInterval)
+	go sat.watchMuteButton(ctx, muteButtonInterval)
 	select {
 	case err := <-errc:
 		stop()

@@ -27,6 +27,8 @@ type fakePlatform struct {
 	wifi            int
 	restartedSvc    int
 	restartedDevice int
+	buttonMuted     bool
+	buttonErr       error
 }
 
 func (p *fakePlatform) SetLED(pattern string) error {
@@ -216,4 +218,16 @@ func (p *fakePlatform) RestartDevice() error {
 	defer p.mu.Unlock()
 	p.restartedDevice++
 	return nil
+}
+
+func (p *fakePlatform) MuteButton() (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.buttonMuted, p.buttonErr
+}
+
+func (p *fakePlatform) pressMuteButton(muted bool) {
+	p.mu.Lock()
+	p.buttonMuted = muted
+	p.mu.Unlock()
 }

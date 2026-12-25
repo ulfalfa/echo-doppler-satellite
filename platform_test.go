@@ -91,3 +91,18 @@ func TestParseWifiLevel(t *testing.T) {
 		t.Error("unknown interface must be an error")
 	}
 }
+
+func TestParseMuteState(t *testing.T) {
+	for _, c := range []struct {
+		in    string
+		muted bool
+	}{{"7\n", false}, {"6\n", true}, {" 7 ", false}} {
+		got, err := parseMuteState(c.in)
+		if err != nil || got != c.muted {
+			t.Errorf("parseMuteState(%q) = %v, %v, want %v", c.in, got, err, c.muted)
+		}
+	}
+	if _, err := parseMuteState("not a number"); err == nil {
+		t.Error("garbage must be an error")
+	}
+}

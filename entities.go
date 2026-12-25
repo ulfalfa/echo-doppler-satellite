@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"math"
+	"time"
 )
 
 // Keys identify the entities towards Home Assistant. They are arbitrary but
@@ -37,6 +39,9 @@ func (s *satellite) buildEntities() []entity {
 				s.mic.SetMuted(mute)
 				s.remember(func(st *persistedState) { st.MicMuted = mute })
 				s.log.Printf("microphone muted: %v", mute)
+				if !mute && s.mic.ButtonMuted() {
+					s.log.Printf("microphone stays muted: the mute button on the device is active")
+				}
 				return nil
 			},
 		},
@@ -97,6 +102,59 @@ func (s *satellite) setLED(pattern string) {
 		return
 	}
 	if e := s.entityByKey(ledEntityKey); e != nil {
+		s.publish(e)
+	}
+}
+
+// watchMuteButton follows the mute button on the device. Pressing it is
+// treated like switching the entity: it overrides what Home Assistant set.
+// Software cannot release the button, so while it is active the entity stays on.
+func (s *satellite) watchMuteButton(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	known := false
+	var last bool
+	var lastErr string
+	for {
+		hw, err := s.plat.MuteButton()
+		switch {
+		case err != nil:
+			// report a failure once instead of every interval
+			if msg := err.Error(); msg != lastErr {
+				s.log.Printf("mute button: %v", msg)
+				lastErr = msg
+			}
+		case !known || hw != last:
+			lastErr = ""
+			s.muteButtonChanged(hw, known)
+			known, last = true, hw
+		default:
+			lastErr = ""
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// muteButtonChanged applies a new button state; after the first reading a
+// change is a press or release and also sets the software mute to match.
+func (s *satellite) muteButtonChanged(muted, pressed bool) {
+	s.mic.SetButtonMuted(muted)
+	if pressed {
+		s.mic.SetMuted(muted)
+		s.remember(func(st *persistedState) { st.MicMuted = muted })
+		s.log.Printf("mute button: microphone muted: %v", muted)
+	} else if muted {
+		s.log.Printf("mute button is active at startup: microphone muted")
+	}
+	// the first reading of a released button changes nothing to report
+	if !pressed && !muted {
+		return
+	}
+	if e := s.entityByKey(micMuteEntityKey); e != nil {
 		s.publish(e)
 	}
 }

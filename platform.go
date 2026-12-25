@@ -29,6 +29,8 @@ type platform interface {
 	LEDPatterns() ([]string, error)
 	// LED returns the pattern currently shown.
 	LED() (string, error)
+	// MuteButton reports whether the mute button on the device is active.
+	MuteButton() (bool, error)
 	// Volume returns the playback volume in percent.
 	Volume() (int, error)
 	SetVolume(percent int) error
@@ -251,4 +253,23 @@ func detached(script string) error {
 		return fmt.Errorf("start %q: %w: %s", script, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func (p echoPlatform) MuteButton() (bool, error) {
+	out, err := exec.Command("/usr/local/bin/lipc-get-prop", "com.doppler.buttond", "muteState").Output()
+	if err != nil {
+		return false, fmt.Errorf("read mute button state: %w", err)
+	}
+	return parseMuteState(string(out))
+}
+
+// parseMuteState reads buttond's muteState: the Echo reports 7 while the
+// microphones are on and 6 while the mute button is active, so bit 0 clear
+// means muted.
+func parseMuteState(out string) (bool, error) {
+	v, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil {
+		return false, fmt.Errorf("parse mute state %q: %w", strings.TrimSpace(out), err)
+	}
+	return v&1 == 0, nil
 }
