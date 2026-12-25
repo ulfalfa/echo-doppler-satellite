@@ -36,9 +36,6 @@ const (
 	msgListEntitiesNumber  = 49
 	msgNumberState         = 50
 	msgNumberCommand       = 51
-	msgListEntitiesSelect  = 52
-	msgSelectState         = 53
-	msgSelectCommand       = 54
 	msgListEntitiesButton  = 61
 	msgButtonCommand       = 62
 	msgListEntitiesEvent   = 107
@@ -235,7 +232,7 @@ func (c *clientConn) dispatch(typ int, payload []byte) (done bool, err error) {
 		return true, c.send(msgDisconnectResponse, nil)
 	case msgSubscribeStates:
 		return false, c.subscribeStates()
-	case msgSelectCommand, msgSwitchCommand, msgNumberCommand, msgButtonCommand, msgLightCommand:
+	case msgSwitchCommand, msgNumberCommand, msgButtonCommand, msgLightCommand:
 		return false, c.entityCommand(typ, payload)
 	case msgSubscribeLogs, msgSubscribeServices, msgSubscribeHAStates:
 		return false, nil // nothing to report

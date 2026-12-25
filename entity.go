@@ -46,52 +46,6 @@ func (m entityMeta) writeHeader(w *pbWriter) {
 	w.str(5, m.icon)
 }
 
-type selectEntity struct {
-	entityMeta
-	options func() ([]string, error)
-	get     func() (string, error)
-	set     func(string) error
-}
-
-func (e selectEntity) listMessage() (int, *pbWriter, error) {
-	options, err := e.options()
-	if err != nil {
-		return 0, nil, err
-	}
-	var w pbWriter
-	e.writeHeader(&w)
-	for _, o := range options {
-		w.str(6, o)
-	}
-	w.uvarint(8, e.category)
-	return msgListEntitiesSelect, &w, nil
-}
-
-func (e selectEntity) stateMessage() (int, *pbWriter, error) {
-	state, err := e.get()
-	if err != nil {
-		return 0, nil, err
-	}
-	var w pbWriter
-	w.fixed32(1, e.key)
-	w.str(2, state)
-	return msgSelectState, &w, nil
-}
-
-func (e selectEntity) commandType() int { return msgSelectCommand }
-
-func (e selectEntity) command(m pbMessage) error {
-	option := m.str(2)
-	options, err := e.options()
-	if err != nil {
-		return err
-	}
-	if !contains(options, option) {
-		return fmt.Errorf("unknown option %q", option)
-	}
-	return e.set(option)
-}
-
 type switchEntity struct {
 	entityMeta
 	get func() bool

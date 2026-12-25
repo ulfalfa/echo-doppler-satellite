@@ -53,7 +53,7 @@ func TestLightIsListedAsAnRGBLightWithEffects(t *testing.T) {
 	if !reflect.DeepEqual(effects, []string{noEffect, "zzz_comets", "zzz_rainbow"}) {
 		t.Errorf("effects = %v, want None and the zzz_ patterns", effects)
 	}
-	ha.expect(msgListEntitiesSelect)
+	ha.expect(msgListEntitiesSwitch)
 }
 
 func TestLightCommandShowsTheColorOnTheRing(t *testing.T) {

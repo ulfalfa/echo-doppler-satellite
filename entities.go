@@ -8,9 +8,9 @@ import (
 )
 
 // Keys identify the entities towards Home Assistant. They are arbitrary but
-// must never change, or Home Assistant creates new entities.
+// must never change, or Home Assistant creates new entities. 0x4c454401 was
+// the LED pattern select, which is gone: do not use it again.
 const (
-	ledEntityKey            uint32 = 0x4c454401
 	micMuteEntityKey        uint32 = 0x4c454402
 	volumeEntityKey         uint32 = 0x4c454403
 	wifiSignalEntityKey     uint32 = 0x4c454404
@@ -34,12 +34,6 @@ func (s *satellite) buildEntities() []entity {
 			light:      s.light,
 			effects:    s.ring.Patterns,
 			apply:      s.applyLight,
-		},
-		selectEntity{
-			entityMeta: entityMeta{key: ledEntityKey, objectID: "led_pattern", name: "LED Pattern", icon: "mdi:led-strip-variant"},
-			options:    s.ledOptions,
-			get:        s.ledChoice,
-			set:        s.setLEDChoice,
 		},
 		switchEntity{
 			entityMeta: entityMeta{key: micMuteEntityKey, objectID: "mic_mute", name: "Mic Mute", icon: "mdi:microphone-off"},
@@ -105,64 +99,15 @@ func (s *satellite) buildEntities() []entity {
 	}
 }
 
-// Choices of the LED pattern select that are not patterns: the light is off,
-// or shows its plain color.
-const (
-	ledChoiceOff   = "off"
-	ledChoiceColor = "color"
-)
-
-func (s *satellite) ledOptions() ([]string, error) {
-	names, err := s.ring.Patterns()
-	if err != nil {
-		return nil, err
-	}
-	options := []string{ledChoiceOff, ledChoiceColor}
-	for _, n := range names {
-		if n != ledChoiceOff {
-			options = append(options, n)
-		}
-	}
-	return options, nil
-}
-
-// ledChoice is the select's view of the light.
-func (s *satellite) ledChoice() (string, error) {
-	st := s.light.State()
-	switch {
-	case !st.On:
-		return ledChoiceOff, nil
-	case st.Effect != "":
-		return st.Effect, nil
-	}
-	return ledChoiceColor, nil
-}
-
-// setLEDChoice turns the light off, to its plain color, or to a pattern.
-func (s *satellite) setLEDChoice(choice string) error {
-	cmd := lightCommand{hasState: true, state: true, hasEffect: true}
-	switch choice {
-	case ledChoiceOff:
-		cmd = lightCommand{hasState: true}
-	case ledChoiceColor:
-	default:
-		cmd.effect = choice
-	}
-	return s.applyLight(cmd)
-}
-
-// applyLight changes the light, saves it and tells Home Assistant, which
-// shows it as the light and as the pattern select.
+// applyLight changes the light, saves it and tells Home Assistant.
 func (s *satellite) applyLight(cmd lightCommand) error {
 	st, err := s.light.Apply(cmd)
 	if err != nil {
 		return err
 	}
 	s.remember(func(p *persistedState) { p.Light = &st })
-	for _, key := range []uint32{lightEntityKey, ledEntityKey} {
-		if e := s.entityByKey(key); e != nil {
-			s.publish(e)
-		}
+	if e := s.entityByKey(lightEntityKey); e != nil {
+		s.publish(e)
 	}
 	return nil
 }

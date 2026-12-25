@@ -28,13 +28,6 @@ func numberCommand(key uint32, v float32) *pbWriter {
 	return &w
 }
 
-func selectCommand(key uint32, state string) *pbWriter {
-	var w pbWriter
-	w.fixed32(1, key)
-	w.str(2, state)
-	return &w
-}
-
 // subscribeAndReadStates subscribes to states and returns the state payloads
 // by entity key.
 func subscribeAndReadStates(t *testing.T, sat *satellite, ha *fakeHA) map[uint32]pbMessage {
@@ -80,7 +73,6 @@ func TestEntitiesAreListed(t *testing.T) {
 		objectID string
 	}{
 		{msgListEntitiesLight, "ring"},
-		{msgListEntitiesSelect, "led_pattern"},
 		{msgListEntitiesSwitch, "mic_mute"},
 		{msgListEntitiesNumber, "volume"},
 		{msgListEntitiesSensor, "wifi_signal"},
@@ -118,9 +110,6 @@ func TestStatesAreReportedOnSubscribe(t *testing.T) {
 	ha := connectHA(t, sat)
 	states := subscribeAndReadStates(t, sat, ha)
 
-	if got := states[ledEntityKey].str(2); got != ledChoiceOff {
-		t.Errorf("led state = %q, want the light to be off", got)
-	}
 	if states[lightEntityKey].boolean(2) {
 		t.Error("the light must start off")
 	}
@@ -138,38 +127,20 @@ func TestStatesAreReportedOnSubscribe(t *testing.T) {
 	}
 }
 
-func TestLEDChoiceSwitchesTheLightAndReportsBothViews(t *testing.T) {
-	sat := newSatelliteForTest(t, &fakePlatform{})
-	ha := connectHA(t, sat)
-	subscribeAndReadStates(t, sat, ha)
-
-	ha.send(msgSelectCommand, selectCommand(ledEntityKey, "zzz_comets"))
-	lightState := nextState(t, ha, msgLightState)
-	if !lightState.boolean(2) || lightState.str(9) != "" && lightState.str(9) != noEffect && lightState.str(9) != "zzz_comets" {
-		t.Errorf("light state = on %v, effect %q", lightState.boolean(2), lightState.str(9))
-	}
-	if got := nextState(t, ha, msgSelectState).str(2); got != "zzz_comets" {
-		t.Errorf("select state = %q, want zzz_comets", got)
-	}
-	if st := sat.light.State(); !st.On || st.Effect != "zzz_comets" {
-		t.Errorf("light = %+v, want on with the comets", st)
-	}
-
-	ha.send(msgSelectCommand, selectCommand(ledEntityKey, ledChoiceColor))
-	waitFor(t, "the plain color", func() bool { st := sat.light.State(); return st.On && st.Effect == "" })
-	ha.send(msgSelectCommand, selectCommand(ledEntityKey, ledChoiceOff))
-	waitFor(t, "the light to go off", func() bool { return !sat.light.State().On })
-}
-
 func TestInvalidCommandsAreIgnored(t *testing.T) {
 	plat := &fakePlatform{volume: 50}
 	sat := newSatelliteForTest(t, plat)
 	ha := connectHA(t, sat)
 
-	ha.send(msgSelectCommand, selectCommand(ledEntityKey, "rm -rf"))   // unknown pattern
-	ha.send(msgSelectCommand, selectCommand(ledEntityKey+100, "off"))  // unknown key
+	ha.send(msgLightCommand, lightCommandFrame(func(w *pbWriter) { // unknown effect
+		w.boolean(2, true)
+		w.boolean(3, true)
+		w.boolean(18, true)
+		w.str(19, "rm -rf")
+	}))
+	ha.send(msgSwitchCommand, switchCommand(lightEntityKey+100, true)) // unknown key
 	ha.send(msgNumberCommand, numberCommand(volumeEntityKey, 150))     // out of range
-	ha.send(msgSwitchCommand, switchCommand(ledEntityKey, true))       // wrong message type for the entity
+	ha.send(msgSwitchCommand, switchCommand(lightEntityKey, true))     // wrong message type for the entity
 	ha.send(msgNumberCommand, numberCommand(wakeCutoffEntityKey, 0.5)) // out of range
 	ha.send(msgPingRequest, nil)
 	ha.expect(msgPingResponse) // all commands were processed before this
