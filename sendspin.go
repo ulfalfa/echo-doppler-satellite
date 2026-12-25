@@ -32,6 +32,10 @@ type sendspinPlayer struct {
 	identity *ecdh.PrivateKey
 	cfg      deviceConfig
 	plat     platform
+	store    *sendspinStore
+	// unpairedAccess lets a server that is not paired use the player, once the
+	// operator has approved it there. Without it a server has to pair first.
+	unpairedAccess bool
 }
 
 // loadIdentity reads the client's static key, or makes a new one: the public
@@ -93,9 +97,14 @@ const (
 	playerLeadTimeMS  = 500
 	playerMinBufferMS = 500
 	playerBufferBytes = 1 << 20
+
+	playerRole = "player@v1"
 )
 
-var errSendspinHandshake = errors.New("sendspin handshake failed")
+var (
+	errSendspinHandshake = errors.New("sendspin handshake failed")
+	errSessionEnded      = errors.New("session ended")
+)
 
 func (p *sendspinPlayer) handle(w http.ResponseWriter, r *http.Request) {
 	ws, err := upgradeWebSocket(w, r)
@@ -105,18 +114,27 @@ func (p *sendspinPlayer) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	defer ws.conn.Close()
 	p.log.Printf("sendspin: connection from %s", ws.RemoteAddr())
-	s := &sendspinSession{p: p, ws: ws, start: time.Now(), filter: newTimeFilter(), timeReplies: make(chan timeReply, 4)}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s.ctx = ctx
+	s := &sendspinSession{p: p, ws: ws, ctx: ctx, start: time.Now(), filter: newTimeFilter(), timeReplies: make(chan timeReply, 4)}
 	if err := s.handshake(); err != nil {
 		p.log.Printf("sendspin: %v", err)
 		return
 	}
-	p.log.Printf("sendspin: encrypted channel to %s established", s.serverID)
-	if err := s.run(); err != nil {
+	p.log.Printf("sendspin: encrypted channel to %s established (%s)", s.serverID, categoryName(s.matched))
+	if err := s.run(); err != nil && !errors.Is(err, errSessionEnded) {
 		p.log.Printf("sendspin: connection ended: %v", err)
 	}
+}
+
+func categoryName(c string) string {
+	switch c {
+	case pskCategoryPairing:
+		return "pairing key"
+	case pskCategoryLongTerm:
+		return "paired"
+	}
+	return "unpaired"
 }
 
 // sendspinSession is one connection of Music Assistant to the player.
@@ -127,9 +145,17 @@ type sendspinSession struct {
 	start time.Time
 
 	serverID string
+	rs       *ecdh.PublicKey // the server's static key
 	send     *noiseCipher
 	recv     *noiseCipher
 	smu      sync.Mutex // keeps the order of the nonces the order of the writes
+
+	// what the current Noise session was built on
+	matched      string // category of the PSK: pairing, long-term or sentinel
+	matchedPSK   []byte
+	lastHash     []byte // handshake hash: the prologue of a re-handshake
+	pairingIndex int    // pairing activations since the last handshake
+	pendingLT    []byte // the long-term PSK offered in client/pair-finalize
 
 	timeReplies chan timeReply
 
@@ -164,6 +190,54 @@ func (s *sendspinSession) readText(what string) (sendspinMessage, []byte, error)
 	return msg, data, nil
 }
 
+// noiseResult is what answering a first Noise message produces.
+type noiseResult struct {
+	msg2     []byte
+	send     *noiseCipher
+	recv     *noiseCipher
+	hash     []byte
+	category string
+	psk      []byte
+}
+
+// negotiate answers the first Noise message of a handshake or re-handshake:
+// it picks the PSK the server refers to, or the Sentinel if we hold none.
+func (s *sendspinSession) negotiate(prologue, msg1 []byte) (noiseResult, error) {
+	r := newNoiseResponder(prologue, s.p.identity, s.rs, newEphemeralKey)
+	payload, err := r.ReadMessage1(msg1)
+	if err != nil {
+		return noiseResult{}, fmt.Errorf("%w: %v", errSendspinHandshake, err)
+	}
+	var pre struct {
+		PSKID       string `json:"psk_id"`
+		PSKCategory string `json:"psk_category"`
+	}
+	if err := json.Unmarshal(payload, &pre); err != nil {
+		return noiseResult{}, fmt.Errorf("%w: the first Noise payload is not JSON: %v", errSendspinHandshake, err)
+	}
+	category, psk := pskCategorySentinel, sentinelPSK()
+	if p, server, ok := s.p.store.Match(pre.PSKCategory, pre.PSKID); ok {
+		if pre.PSKCategory == pskCategoryLongTerm && server != s.serverID {
+			return noiseResult{}, fmt.Errorf("%w: the key belongs to another server", errSendspinHandshake)
+		}
+		category, psk = pre.PSKCategory, p
+	} else if pre.PSKID != pskID(sentinelPSK()) {
+		// a key we do not hold (for example after a reset): the server may offer pairing again
+		s.p.log.Printf("sendspin: the server refers to a %q key we do not hold: continuing unpaired", pre.PSKCategory)
+	}
+	msg2, send, recv, err := r.WriteMessage2(psk, []byte("{}"))
+	if err != nil {
+		return noiseResult{}, fmt.Errorf("%w: %v", errSendspinHandshake, err)
+	}
+	return noiseResult{msg2: msg2, send: send, recv: recv, hash: r.Hash(), category: category, psk: psk}, nil
+}
+
+func noiseHandshakeMessage(msg2 []byte) ([]byte, error) {
+	return json.Marshal(sendspinMessage{Type: "noise/handshake", Payload: mustJSON(map[string]string{
+		"data": base64.RawURLEncoding.EncodeToString(msg2),
+	})})
+}
+
 // handshake runs client/init, server/init and the two Noise messages.
 func (s *sendspinSession) handshake() error {
 	initBytes, err := json.Marshal(sendspinMessage{Type: "client/init", Payload: mustJSON(map[string]any{
@@ -196,8 +270,7 @@ func (s *sendspinSession) handshake() error {
 	if err != nil {
 		return fmt.Errorf("%w: server_id is not base64url: %v", errSendspinHandshake, err)
 	}
-	rs, err := ecdh.X25519().NewPublicKey(rsBytes)
-	if err != nil {
+	if s.rs, err = ecdh.X25519().NewPublicKey(rsBytes); err != nil {
 		return fmt.Errorf("%w: server_id is not a Curve25519 key: %v", errSendspinHandshake, err)
 	}
 	s.serverID = si.ServerID
@@ -217,43 +290,40 @@ func (s *sendspinSession) handshake() error {
 		return fmt.Errorf("%w: noise data is not base64url: %v", errSendspinHandshake, err)
 	}
 
-	prologue := append(append([]byte(nil), initBytes...), serverInitBytes...)
-	r := newNoiseResponder(prologue, s.p.identity, rs, newEphemeralKey)
-	payload, err := r.ReadMessage1(msg1)
+	res, err := s.negotiate(append(append([]byte(nil), initBytes...), serverInitBytes...), msg1)
 	if err != nil {
-		return fmt.Errorf("%w: %v", errSendspinHandshake, err)
+		return err
 	}
-	var pre struct {
-		PSKID       string `json:"psk_id"`
-		PSKCategory string `json:"psk_category"`
-	}
-	if err := json.Unmarshal(payload, &pre); err != nil {
-		return fmt.Errorf("%w: the first Noise payload is not JSON: %v", errSendspinHandshake, err)
-	}
-	// We hold no pairing records yet, so every reference is a lookup miss and
-	// the handshake continues with the Sentinel PSK (unpaired session).
-	if pre.PSKID != pskID(sentinelPSK()) {
-		s.p.log.Printf("sendspin: the server refers to a %q key we do not hold (%s): continuing unpaired", pre.PSKCategory, pre.PSKID)
-	}
-	msg2, send, recv, err := r.WriteMessage2(sentinelPSK(), []byte("{}"))
-	if err != nil {
-		return fmt.Errorf("%w: %v", errSendspinHandshake, err)
-	}
-	reply, err := json.Marshal(sendspinMessage{Type: "noise/handshake", Payload: mustJSON(map[string]string{
-		"data": base64.RawURLEncoding.EncodeToString(msg2),
-	})})
+	reply, err := noiseHandshakeMessage(res.msg2)
 	if err != nil {
 		return fmt.Errorf("encode the second Noise message: %w", err)
 	}
 	if err := s.ws.WriteMessage(wsText, reply); err != nil {
 		return err
 	}
-	s.send, s.recv = send, recv
+	s.adopt(res)
 	return nil
+}
+
+// adopt switches to the keys and facts of a finished handshake. The receiving
+// side only changes in the reading goroutine; the sending side is set by the
+// caller under smu for a re-handshake.
+func (s *sendspinSession) adopt(res noiseResult) {
+	s.send, s.recv = res.send, res.recv
+	s.matched, s.matchedPSK, s.lastHash = res.category, res.psk, res.hash
+	s.pairingIndex = 0
+	s.pendingLT = nil
 }
 
 // sendJSON sends an encrypted JSON message.
 func (s *sendspinSession) sendJSON(msgType string, payload any) error {
+	return s.sendJSONThen(msgType, payload, nil)
+}
+
+// sendJSONThen sends a message and then, under the same lock, switches the
+// sending cipher: nothing is sent with the old key after the message, and
+// nothing with the new key before it.
+func (s *sendspinSession) sendJSONThen(msgType string, payload any, next *noiseCipher) error {
 	body, err := json.Marshal(sendspinMessage{Type: msgType, Payload: mustJSON(payload)})
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", msgType, err)
@@ -264,7 +334,22 @@ func (s *sendspinSession) sendJSON(msgType string, payload any) error {
 	if err != nil {
 		return err
 	}
-	return s.ws.WriteMessage(wsBinary, ct)
+	if err := s.ws.WriteMessage(wsBinary, ct); err != nil {
+		return err
+	}
+	if next != nil {
+		s.send = next
+	}
+	return nil
+}
+
+// goodbye tells the server why the connection ends, and ends it.
+func (s *sendspinSession) goodbye(reason string) error {
+	s.p.log.Printf("sendspin: leaving the server: %s", reason)
+	if err := s.sendJSON("client/goodbye", map[string]string{"reason": reason}); err != nil {
+		return err
+	}
+	return errSessionEnded
 }
 
 // run reads encrypted messages until the connection ends.
@@ -307,6 +392,15 @@ func (s *sendspinSession) dispatch(msg sendspinMessage, received int64) error {
 		return s.sendHello()
 	case "server/activate":
 		return s.onActivate(msg.Payload)
+	case "noise/handshake":
+		return s.onRehandshake(msg.Payload)
+	case "server/pair-finalize":
+		return s.onPairFinalize()
+	case "pair/abort":
+		s.p.log.Printf("sendspin: the server aborted the pairing: %s", truncate(string(msg.Payload), 200))
+		s.pendingLT = nil
+	case "server/unpair":
+		return s.onUnpair()
 	case "server/time":
 		var t struct {
 			ClientTransmitted int64 `json:"client_transmitted"`
@@ -323,6 +417,35 @@ func (s *sendspinSession) dispatch(msg sendspinMessage, received int64) error {
 	default:
 		s.p.log.Printf("sendspin: %s %s", msg.Type, truncate(string(msg.Payload), 300))
 	}
+	return nil
+}
+
+// onRehandshake answers a new first Noise message inside the open channel:
+// the server uses it to move to the pairing PSK or to a new long-term PSK.
+func (s *sendspinSession) onRehandshake(payload json.RawMessage) error {
+	var d struct {
+		Data string `json:"data"`
+	}
+	if err := json.Unmarshal(payload, &d); err != nil {
+		return fmt.Errorf("noise/handshake: %w", err)
+	}
+	msg1, err := base64.RawURLEncoding.DecodeString(d.Data)
+	if err != nil {
+		return fmt.Errorf("noise/handshake data: %w", err)
+	}
+	res, err := s.negotiate(s.lastHash, msg1)
+	if err != nil {
+		return err
+	}
+	// message two still travels under the old keys
+	if err := s.sendJSONThen("noise/handshake", map[string]string{"data": base64.RawURLEncoding.EncodeToString(res.msg2)}, res.send); err != nil {
+		return err
+	}
+	s.recv = res.recv
+	s.matched, s.matchedPSK, s.lastHash = res.category, res.psk, res.hash
+	s.pairingIndex = 0
+	s.pendingLT = nil
+	s.p.log.Printf("sendspin: new session keys (%s)", categoryName(s.matched))
 	return nil
 }
 
@@ -343,7 +466,7 @@ func (s *sendspinSession) sendHello() error {
 			"software_version": cfg.serverInfo,
 			"mac_address":      strings.ToLower(cfg.macAddress),
 		},
-		"supported_roles": []string{"player@v1"},
+		"supported_roles": []string{playerRole},
 		"player@v1_support": map[string]any{
 			"supported_formats": []playerFormat{
 				{Codec: "pcm", Channels: 2, SampleRate: 48000, BitDepth: 16},
@@ -352,36 +475,131 @@ func (s *sendspinSession) sendHello() error {
 			"buffer_capacity": playerBufferBytes,
 		},
 		"supported_pair_methods": map[string]any{"pairing_psk": map[string]any{"locations": []string{"operator"}}},
-		"unpaired_access":        map[string]any{"enabled": true},
+		"unpaired_access":        map[string]any{"enabled": s.p.unpairedAccess},
 	})
+}
+
+// activitiesAllowed says whether a server may declare these activities for
+// the PSK the session was built on.
+func activitiesAllowed(category string, activities []string, unpaired bool) bool {
+	playback, pairing := false, false
+	for _, a := range activities {
+		switch a {
+		case "playback":
+			playback = true
+		case "pairing":
+			pairing = true
+		default:
+			return false
+		}
+	}
+	if category == pskCategoryLongTerm {
+		return !pairing
+	}
+	return !playback || unpaired
+}
+
+// rejectActivation picks the goodbye for an activation that is not allowed.
+func (s *sendspinSession) rejectActivation(activities []string) error {
+	if s.matched == pskCategorySentinel && !s.p.unpairedAccess && activitiesAllowed(s.matched, activities, true) {
+		return s.goodbye("pairing_required")
+	}
+	return s.goodbye("unauthorized")
 }
 
 func (s *sendspinSession) onActivate(payload json.RawMessage) error {
 	var a struct {
-		Activities  []string `json:"activities"`
-		ActiveRoles []string `json:"active_roles"`
+		Activities  []string  `json:"activities"`
+		ActiveRoles *[]string `json:"active_roles"`
+		Pairing     *struct {
+			Method string `json:"method"`
+		} `json:"pairing"`
 	}
 	if err := json.Unmarshal(payload, &a); err != nil {
 		return fmt.Errorf("server/activate: %w", err)
 	}
-	s.p.log.Printf("sendspin: server/activate activities %v roles %v", a.Activities, a.ActiveRoles)
+	s.p.log.Printf("sendspin: server/activate %s", truncate(string(payload), 300))
+	if !activitiesAllowed(s.matched, a.Activities, s.p.unpairedAccess) {
+		return s.rejectActivation(a.Activities)
+	}
+	var roles []string
+	if a.ActiveRoles != nil {
+		roles = *a.ActiveRoles
+	}
+	for _, r := range roles {
+		if r != playerRole {
+			return s.goodbye("unauthorized")
+		}
+	}
+	if len(roles) > 0 && !activitiesAllowed(s.matched, append(append([]string(nil), a.Activities...), "playback"), s.p.unpairedAccess) {
+		return s.rejectActivation(append(append([]string(nil), a.Activities...), "playback"))
+	}
+	if contains(a.Activities, "pairing") {
+		if err := s.startPairing(a.Pairing != nil && a.Pairing.Method == "pairing_psk"); err != nil {
+			return err
+		}
+	}
+
 	s.mu.Lock()
 	s.activated = true
 	if a.ActiveRoles != nil {
-		s.playerRole = false
-		for _, r := range a.ActiveRoles {
-			if r == "player@v1" {
-				s.playerRole = true
-			}
-		}
+		s.playerRole = contains(roles, playerRole)
 	}
-	startSync := !s.syncStarted
-	s.syncStarted = true
+	// the clock is needed once the player is active; before that (for example
+	// while pairing) there is nothing to schedule
+	startSync := s.playerRole && !s.syncStarted
+	if startSync {
+		s.syncStarted = true
+	}
 	s.mu.Unlock()
 	if startSync {
 		go s.syncLoop()
 	}
 	return s.maybeSendState()
+}
+
+// startPairing answers an activation that asks for pairing with the pairing
+// PSK: the client offers a new long-term PSK and sends it right away.
+func (s *sendspinSession) startPairing(methodIsPairingPSK bool) error {
+	s.pairingIndex++
+	if !methodIsPairingPSK || s.matched != pskCategoryPairing {
+		return s.sendJSON("pair/abort", map[string]any{"pairing_index": s.pairingIndex, "reason": "method_not_supported"})
+	}
+	psk := make([]byte, 32)
+	if _, err := rand.Read(psk); err != nil {
+		return fmt.Errorf("make the long-term PSK: %w", err)
+	}
+	s.pendingLT = psk
+	s.p.log.Printf("sendspin: pairing with %s", s.serverID)
+	if err := s.sendJSON("client/pair-init", map[string]any{"pairing_index": s.pairingIndex}); err != nil {
+		return err
+	}
+	return s.sendJSON("client/pair-finalize", map[string]string{"long_term_psk": base64.RawURLEncoding.EncodeToString(psk)})
+}
+
+// onPairFinalize keeps the record once the server confirms that it has its own.
+func (s *sendspinSession) onPairFinalize() error {
+	if s.pendingLT == nil {
+		s.p.log.Printf("sendspin: server/pair-finalize without a pairing in progress ignored")
+		return nil
+	}
+	if err := s.p.store.AddRecord(s.serverID, s.pendingLT); err != nil {
+		return fmt.Errorf("keep the pairing record: %w", err)
+	}
+	s.pendingLT = nil
+	s.p.log.Printf("sendspin: paired with %s", s.serverID)
+	return nil
+}
+
+// onUnpair forgets the pairing with this server.
+func (s *sendspinSession) onUnpair() error {
+	if s.matched != pskCategoryLongTerm {
+		return nil // an unpaired session ignores it
+	}
+	if err := s.p.store.RemoveRecord(s.matchedPSK); err != nil {
+		return fmt.Errorf("forget the pairing: %w", err)
+	}
+	return s.goodbye("unpaired")
 }
 
 // syncLoop keeps the clock filter fed with bursts of time requests.

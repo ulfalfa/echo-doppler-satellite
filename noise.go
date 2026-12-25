@@ -214,6 +214,10 @@ func (r *noiseResponder) ReadMessage1(msg []byte) ([]byte, error) {
 	return r.ss.decryptAndHash(msg[noiseDHLen:])
 }
 
+// Hash is the handshake hash. After the second message it is the prologue of
+// a later re-handshake.
+func (r *noiseResponder) Hash() []byte { return append([]byte(nil), r.ss.h[:]...) }
+
 // WriteMessage2 processes "e, ee, se, psk", returns the message, and splits
 // the state into the ciphers for sending and receiving.
 func (r *noiseResponder) WriteMessage2(psk, payload []byte) (msg []byte, send, recv *noiseCipher, err error) {

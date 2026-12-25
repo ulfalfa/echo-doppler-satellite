@@ -33,6 +33,9 @@ func main() {
 	ringGlob := flag.String("ring", "/sys/bus/i2c/devices/2-003[2-5]/all_leds", "files of the four LED chips of the ring")
 	patternDir := flag.String("ring-patterns", "/usr/local/etc/ledd", "directory with the ring patterns (NAME.animation)")
 	sendspinAddr := flag.String("sendspin", "", "address of the Sendspin client endpoint, e.g. :8928; empty disables it")
+	sendspinStorePath := flag.String("sendspin-store", "/var/lib/echosat/sendspin.json", "file with the pairing PSK and the pairing records")
+	sendspinUnpaired := flag.Bool("sendspin-unpaired", false, "let a server play without pairing, once its operator has approved the player there")
+	printToken := flag.Bool("sendspin-token", false, "print the pairing token for the server's operator and exit")
 	sendspinKey := flag.String("sendspin-key", "/var/lib/echosat/sendspin.key", "file with the Sendspin identity (a Curve25519 private key)")
 	micPath := flag.String("mic", "/tmp/spy", "FIFO with 16 kHz mono s16 microphone audio")
 	detector := flag.String("detector", "", "wake word detector program, started as: program model cutoff host port id")
@@ -41,6 +44,12 @@ func main() {
 	buttonDevice := flag.String("button-device", "/dev/input/event0", "input device of the action button; empty disables it")
 	statePath := flag.String("state", "", "file that keeps microphone mute, wake word cutoff and volume across restarts")
 	flag.Parse()
+	if *printToken {
+		if err := showPairingToken(*sendspinKey, *sendspinStorePath); err != nil {
+			log.Fatalf("pairing token: %v", err)
+		}
+		return
+	}
 	if *statePath == "" {
 		log.Fatal("flag -state is required: name the file that keeps the settings across restarts")
 	}
@@ -121,7 +130,11 @@ func main() {
 			logger.Fatalf("listen sendspin: %v", err)
 		}
 		logger.Printf("sendspin client %s on %s", clientID(identity), *sendspinAddr)
-		player := &sendspinPlayer{log: logger, identity: identity, cfg: cfg, plat: plat}
+		store, err := openSendspinStore(*sendspinStorePath)
+		if err != nil {
+			logger.Fatalf("sendspin: %v", err)
+		}
+		player := &sendspinPlayer{log: logger, identity: identity, cfg: cfg, plat: plat, store: store, unpairedAccess: *sendspinUnpaired}
 		go func() { errc <- player.serve(ln) }()
 	}
 	go func() { errc <- sat.serve(apiLn) }()
@@ -147,6 +160,22 @@ func main() {
 	case <-ctx.Done():
 		logger.Printf("shutting down")
 	}
+}
+
+// showPairingToken prints what the operator enters into Music Assistant to
+// pair with this player. Anyone who holds it can pair a server with the
+// player, so it is shown on request only and not written to the log.
+func showPairingToken(keyPath, storePath string) error {
+	identity, err := loadIdentity(keyPath)
+	if err != nil {
+		return err
+	}
+	store, err := openSendspinStore(storePath)
+	if err != nil {
+		return err
+	}
+	fmt.Println(pairingToken(identity.PublicKey().Bytes(), store.PairingPSK()))
+	return nil
 }
 
 // openRing finds the LED chips and the patterns.

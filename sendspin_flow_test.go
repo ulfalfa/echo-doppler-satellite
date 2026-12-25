@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -18,18 +19,25 @@ type fakeServer struct {
 	t    *testing.T
 	c    *wsTestClient
 	s    *ecdh.PrivateKey
-	send *noiseCipher // server to client
-	recv *noiseCipher // client to server
+	rs   *ecdh.PublicKey // the player's static key
+	hash []byte          // handshake hash of the current session
+	send *noiseCipher    // server to player
+	recv *noiseCipher    // player to server
 }
 
-func newTestPlayer(t *testing.T, volume int) (*sendspinPlayer, *httptest.Server) {
+func newTestPlayer(t *testing.T, volume int, unpaired bool) (*sendspinPlayer, *httptest.Server) {
 	t.Helper()
-	identity, err := loadIdentity(t.TempDir() + "/key")
+	dir := t.TempDir()
+	identity, err := loadIdentity(filepath.Join(dir, "key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := openSendspinStore(filepath.Join(dir, "sendspin.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := deviceConfig{friendlyName: "Echo Test", macAddress: "AA:BB:CC:DD:EE:FF", model: "Echo", serverInfo: "echosat test"}
-	p := &sendspinPlayer{log: log.New(io.Discard, "", 0), identity: identity, cfg: cfg, plat: &fakePlatform{volume: volume}}
+	p := &sendspinPlayer{log: log.New(io.Discard, "", 0), identity: identity, cfg: cfg, plat: &fakePlatform{volume: volume}, store: store, unpairedAccess: unpaired}
 	mux := http.NewServeMux()
 	mux.HandleFunc(sendspinPath, p.handle)
 	srv := httptest.NewServer(mux)
@@ -40,22 +48,89 @@ func newTestPlayer(t *testing.T, volume int) (*sendspinPlayer, *httptest.Server)
 func (f *fakeServer) sendText(msgType string, payload any) []byte {
 	f.t.Helper()
 	b, err := json.Marshal(sendspinMessage{Type: msgType, Payload: mustJSON(payload)})
-	if err != nil {
-		f.t.Fatal(err)
-	}
+	mustNoise(f.t, err)
 	f.c.send(f.t, true, wsText, b)
 	return b
 }
 
-// connect does the handshake as the initiator, with the Sentinel PSK.
+// testInitiator is the server's half of a Noise handshake.
+type testInitiator struct {
+	ss symmetricState
+	e  *ecdh.PrivateKey
+	s  *ecdh.PrivateKey
+	rs *ecdh.PublicKey
+}
+
+// startInitiator makes Noise message 1: e, es, ss.
+func startInitiator(t *testing.T, prologue []byte, s *ecdh.PrivateKey, rs *ecdh.PublicKey, payload []byte) (*testInitiator, []byte) {
+	t.Helper()
+	i := &testInitiator{ss: newSymmetricState(), s: s, rs: rs}
+	i.ss.mixHash(prologue)
+	i.ss.mixHash(s.PublicKey().Bytes())
+	i.ss.mixHash(rs.Bytes())
+	var err error
+	i.e, err = newEphemeralKey()
+	mustNoise(t, err)
+	i.ss.mixHash(i.e.PublicKey().Bytes())
+	mustNoise(t, i.ss.mixKey(i.e.PublicKey().Bytes()))
+	es, err := i.e.ECDH(rs)
+	mustNoise(t, err)
+	mustNoise(t, i.ss.mixKey(es))
+	sse, err := s.ECDH(rs)
+	mustNoise(t, err)
+	mustNoise(t, i.ss.mixKey(sse))
+	ct, err := i.ss.encryptAndHash(payload)
+	mustNoise(t, err)
+	return i, append(i.e.PublicKey().Bytes(), ct...)
+}
+
+// finish reads Noise message 2 (e, ee, se, psk) and splits the ciphers.
+func (i *testInitiator) finish(t *testing.T, msg2, psk []byte) (send, recv *noiseCipher, hash []byte) {
+	t.Helper()
+	re, err := ecdh.X25519().NewPublicKey(msg2[:32])
+	mustNoise(t, err)
+	i.ss.mixHash(msg2[:32])
+	mustNoise(t, i.ss.mixKey(msg2[:32]))
+	ee, err := i.e.ECDH(re)
+	mustNoise(t, err)
+	mustNoise(t, i.ss.mixKey(ee))
+	se, err := i.s.ECDH(re)
+	mustNoise(t, err)
+	mustNoise(t, i.ss.mixKey(se))
+	mustNoise(t, i.ss.mixKeyAndHash(psk))
+	pt, err := i.ss.decryptAndHash(msg2[32:])
+	mustNoise(t, err)
+	if string(pt) != "{}" {
+		t.Fatalf("payload 2 = %q", pt)
+	}
+	keys := hkdf(i.ss.ck, nil, 2)
+	send, err = newNoiseCipher(keys[0][:])
+	mustNoise(t, err)
+	recv, err = newNoiseCipher(keys[1][:])
+	mustNoise(t, err)
+	return send, recv, append([]byte(nil), i.ss.h[:]...)
+}
+
+func pskPayload(psk []byte, category string) []byte {
+	return mustJSON(map[string]string{"psk_id": pskID(psk), "psk_category": category})
+}
+
+// connectFakeServer does the whole handshake with the Sentinel PSK.
 func connectFakeServer(t *testing.T, srv *httptest.Server) *fakeServer {
 	t.Helper()
+	return connectFakeServerWith(t, srv, nil, sentinelPSK(), pskCategorySentinel)
+}
+
+// connectFakeServerWith does the handshake as the server with the given
+// static key (nil for a new one) and PSK.
+func connectFakeServerWith(t *testing.T, srv *httptest.Server, static *ecdh.PrivateKey, psk []byte, category string) *fakeServer {
+	t.Helper()
 	c, _ := dialWS(t, srv, "")
-	f := &fakeServer{t: t, c: c}
+	f := &fakeServer{t: t, c: c, s: static}
 	var err error
-	f.s, err = newEphemeralKey()
-	if err != nil {
-		t.Fatal(err)
+	if f.s == nil {
+		f.s, err = newEphemeralKey()
+		mustNoise(t, err)
 	}
 
 	op, initBytes := c.receive(t)
@@ -72,44 +147,14 @@ func connectFakeServer(t *testing.T, srv *httptest.Server) *fakeServer {
 		t.Fatalf("client/init = %s", initBytes)
 	}
 	clientPub, err := base64.RawURLEncoding.DecodeString(ci.ClientID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rs, err := ecdh.X25519().NewPublicKey(clientPub)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoise(t, err)
+	f.rs, err = ecdh.X25519().NewPublicKey(clientPub)
+	mustNoise(t, err)
 
-	serverInit := f.sendText("server/init", map[string]any{
-		"server_id": base64.RawURLEncoding.EncodeToString(f.s.PublicKey().Bytes()),
-		"version":   1,
-	})
-	prologue := append(append([]byte(nil), initBytes...), serverInit...)
-
-	// Noise message 1 as the initiator: e, es, ss
-	ss := newSymmetricState()
-	ss.mixHash(prologue)
-	ss.mixHash(f.s.PublicKey().Bytes())
-	ss.mixHash(rs.Bytes())
-	e, err := newEphemeralKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ss.mixHash(e.PublicKey().Bytes())
-	mustNoise(t, ss.mixKey(e.PublicKey().Bytes()))
-	es, err := e.ECDH(rs)
-	mustNoise(t, err)
-	mustNoise(t, ss.mixKey(es))
-	sse, err := f.s.ECDH(rs)
-	mustNoise(t, err)
-	mustNoise(t, ss.mixKey(sse))
-	payload := mustJSON(map[string]string{"psk_id": pskID(sentinelPSK()), "psk_category": "sn"})
-	ct, err := ss.encryptAndHash(payload)
-	mustNoise(t, err)
-	msg1 := append(e.PublicKey().Bytes(), ct...)
+	serverInit := f.sendText("server/init", map[string]any{"server_id": serverIDOf(f.s), "version": 1})
+	ini, msg1 := startInitiator(t, append(append([]byte(nil), initBytes...), serverInit...), f.s, f.rs, pskPayload(psk, category))
 	f.sendText("noise/handshake", map[string]string{"data": base64.RawURLEncoding.EncodeToString(msg1)})
 
-	// Noise message 2: e, ee, se, psk
 	op, raw := c.receive(t)
 	var hs struct {
 		Type    string `json:"type"`
@@ -122,28 +167,24 @@ func connectFakeServer(t *testing.T, srv *httptest.Server) *fakeServer {
 	}
 	msg2, err := base64.RawURLEncoding.DecodeString(hs.Payload.Data)
 	mustNoise(t, err)
-	re, err := ecdh.X25519().NewPublicKey(msg2[:32])
-	mustNoise(t, err)
-	ss.mixHash(msg2[:32])
-	mustNoise(t, ss.mixKey(msg2[:32]))
-	ee, err := e.ECDH(re)
-	mustNoise(t, err)
-	mustNoise(t, ss.mixKey(ee))
-	se, err := f.s.ECDH(re)
-	mustNoise(t, err)
-	mustNoise(t, ss.mixKey(se))
-	mustNoise(t, ss.mixKeyAndHash(sentinelPSK()))
-	pt, err := ss.decryptAndHash(msg2[32:])
-	mustNoise(t, err)
-	if string(pt) != "{}" {
-		t.Fatalf("payload 2 = %q", pt)
-	}
-	keys := hkdf(ss.ck, nil, 2)
-	f.send, err = newNoiseCipher(keys[0][:])
-	mustNoise(t, err)
-	f.recv, err = newNoiseCipher(keys[1][:])
-	mustNoise(t, err)
+	f.send, f.recv, f.hash = ini.finish(t, msg2, psk)
 	return f
+}
+
+func serverIDOf(s *ecdh.PrivateKey) string {
+	return base64.RawURLEncoding.EncodeToString(s.PublicKey().Bytes())
+}
+
+// rehandshake moves the open connection to another PSK, as the server does
+// to start pairing or to use a new long-term PSK.
+func (f *fakeServer) rehandshake(psk []byte, category string) {
+	f.t.Helper()
+	ini, msg1 := startInitiator(f.t, f.hash, f.s, f.rs, pskPayload(psk, category))
+	f.sendEncrypted("noise/handshake", map[string]string{"data": base64.RawURLEncoding.EncodeToString(msg1)})
+	reply := f.expect("noise/handshake") // still under the old keys
+	msg2, err := base64.RawURLEncoding.DecodeString(reply["data"].(string))
+	mustNoise(f.t, err)
+	f.send, f.recv, f.hash = ini.finish(f.t, msg2, psk)
 }
 
 func mustNoise(t *testing.T, err error) {
@@ -202,8 +243,17 @@ func (f *fakeServer) answerBurst(offset int64) {
 	}
 }
 
+// expectClosed checks that the player ended the connection.
+func (f *fakeServer) expectClosed() {
+	f.t.Helper()
+	var one [1]byte
+	if _, err := f.c.br.Read(one[:]); err == nil {
+		f.t.Error("the connection should have been closed")
+	}
+}
+
 func TestPlayerJoinsAndReportsItsState(t *testing.T) {
-	_, srv := newTestPlayer(t, 40)
+	_, srv := newTestPlayer(t, 40, true)
 	f := connectFakeServer(t, srv)
 
 	f.sendEncrypted("server/hello", map[string]any{"name": "Music Assistant"})
@@ -253,12 +303,11 @@ func TestPlayerJoinsAndReportsItsState(t *testing.T) {
 }
 
 func TestNoStateWithoutThePlayerRole(t *testing.T) {
-	_, srv := newTestPlayer(t, 40)
+	_, srv := newTestPlayer(t, 40, true)
 	f := connectFakeServer(t, srv)
 	f.sendEncrypted("server/hello", map[string]any{"name": "Music Assistant"})
 	f.expect("client/hello")
 	f.sendEncrypted("server/activate", map[string]any{"activities": []string{}, "active_roles": []string{}})
-	f.answerBurst(500)
 	_ = f.c.conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
 	var one [1]byte
 	if n, err := f.c.br.Read(one[:]); err == nil {
@@ -267,7 +316,7 @@ func TestNoStateWithoutThePlayerRole(t *testing.T) {
 }
 
 func TestServerErrorEndsTheConnection(t *testing.T) {
-	_, srv := newTestPlayer(t, 40)
+	_, srv := newTestPlayer(t, 40, true)
 	c, _ := dialWS(t, srv, "")
 	c.receive(t) // client/init
 	b, _ := json.Marshal(sendspinMessage{Type: "server/error", Payload: mustJSON(map[string]string{"reason": "unsupported_version"})})
@@ -279,10 +328,9 @@ func TestServerErrorEndsTheConnection(t *testing.T) {
 }
 
 func TestTamperedHandshakeEndsTheConnection(t *testing.T) {
-	_, srv := newTestPlayer(t, 40)
+	_, srv := newTestPlayer(t, 40, true)
 	c, _ := dialWS(t, srv, "")
-	_, initBytes := c.receive(t)
-	_ = initBytes
+	c.receive(t)
 	b, _ := json.Marshal(sendspinMessage{Type: "server/init", Payload: mustJSON(map[string]any{
 		"server_id": "gpijZSqrAatC6DmRbAUx_2GK_YPhtI0OTAdA5PDeNw8", "version": 1})})
 	c.send(t, true, wsText, b)
@@ -292,5 +340,177 @@ func TestTamperedHandshakeEndsTheConnection(t *testing.T) {
 	var one [1]byte
 	if _, err := c.br.Read(one[:]); err == nil {
 		t.Error("a handshake that does not authenticate must end silently")
+	}
+}
+
+// pairViaToken runs the whole pairing as Music Assistant does it and returns
+// the long-term PSK the player offered.
+func pairViaToken(t *testing.T, p *sendspinPlayer, srv *httptest.Server, static *ecdh.PrivateKey) (*fakeServer, []byte) {
+	t.Helper()
+	// the operator copies the token from the device into the server
+	_, pairingPSK, err := parsePairingToken(pairingToken(p.identity.PublicKey().Bytes(), p.store.PairingPSK()))
+	mustNoise(t, err)
+
+	f := connectFakeServerWith(t, srv, static, sentinelPSK(), pskCategorySentinel)
+	f.sendEncrypted("server/hello", map[string]any{"name": "Music Assistant"})
+	f.expect("client/hello")
+	f.rehandshake(pairingPSK, pskCategoryPairing)
+	f.sendEncrypted("server/activate", map[string]any{
+		"activities": []string{"pairing"}, "active_roles": []string{}, "pairing": map[string]string{"method": "pairing_psk"},
+	})
+	init := f.expect("client/pair-init")
+	if init["pairing_index"] != float64(1) {
+		t.Errorf("pairing_index = %v, want 1", init["pairing_index"])
+	}
+	fin := f.expect("client/pair-finalize")
+	lt, err := base64.RawURLEncoding.DecodeString(fin["long_term_psk"].(string))
+	if err != nil || len(lt) != 32 {
+		t.Fatalf("long_term_psk = %v", fin["long_term_psk"])
+	}
+	if p.store.RecordCount() != 0 {
+		t.Error("the record must only be kept once the server confirms")
+	}
+	f.sendEncrypted("server/pair-finalize", map[string]any{})
+	f.rehandshake(lt, pskCategoryLongTerm)
+	return f, lt
+}
+
+func TestPairingWithTheToken(t *testing.T) {
+	p, srv := newTestPlayer(t, 40, false)
+	f, lt := pairViaToken(t, p, srv, nil)
+	if _, server, ok := p.store.Match(pskCategoryLongTerm, pskID(lt)); !ok || server != serverIDOf(f.s) {
+		t.Errorf("record for %s not kept: %v %q", serverIDOf(f.s), ok, server)
+	}
+	// the paired session can play
+	f.sendEncrypted("server/activate", map[string]any{"activities": []string{"playback"}, "active_roles": []string{"player@v1"}})
+	f.answerBurst(1_000_000)
+	f.expect("client/state")
+}
+
+func TestPairedServerReconnectsWithItsLongTermKey(t *testing.T) {
+	p, srv := newTestPlayer(t, 40, false)
+	first, lt := pairViaToken(t, p, srv, nil)
+	first.c.conn.Close()
+
+	// a new connection of the same server refers to the long-term key right away
+	f := connectFakeServerWith(t, srv, first.s, lt, pskCategoryLongTerm)
+	f.sendEncrypted("server/hello", map[string]any{"name": "Music Assistant"})
+	f.expect("client/hello")
+	f.sendEncrypted("server/activate", map[string]any{"activities": []string{"playback"}, "active_roles": []string{"player@v1"}})
+	f.answerBurst(1_000_000)
+	f.expect("client/state")
+}
+
+func TestLongTermKeyOfAnotherServerFailsTheHandshake(t *testing.T) {
+	p, srv := newTestPlayer(t, 40, false)
+	first, lt := pairViaToken(t, p, srv, nil)
+	first.c.conn.Close()
+	// a different server (other static key) refers to the key that belongs to the first one
+	c, _ := dialWS(t, srv, "")
+	_, initBytes := c.receive(t)
+	other, err := newEphemeralKey()
+	mustNoise(t, err)
+	var ci struct {
+		Payload struct {
+			ClientID string `json:"client_id"`
+		} `json:"payload"`
+	}
+	mustNoise(t, json.Unmarshal(initBytes, &ci))
+	pub, _ := base64.RawURLEncoding.DecodeString(ci.Payload.ClientID)
+	rs, err := ecdh.X25519().NewPublicKey(pub)
+	mustNoise(t, err)
+	serverInit, _ := json.Marshal(sendspinMessage{Type: "server/init", Payload: mustJSON(map[string]any{"server_id": serverIDOf(other), "version": 1})})
+	c.send(t, true, wsText, serverInit)
+	_, msg1 := startInitiator(t, append(append([]byte(nil), initBytes...), serverInit...), other, rs, pskPayload(lt, pskCategoryLongTerm))
+	hs, _ := json.Marshal(sendspinMessage{Type: "noise/handshake", Payload: mustJSON(map[string]string{"data": base64.RawURLEncoding.EncodeToString(msg1)})})
+	c.send(t, true, wsText, hs)
+	var one [1]byte
+	if _, err := c.br.Read(one[:]); err == nil {
+		t.Error("the key of another server must fail the handshake")
+	}
+}
+
+func TestPairingIsRefusedOnAnUnpairedSession(t *testing.T) {
+	_, srv := newTestPlayer(t, 40, false)
+	f := connectFakeServer(t, srv) // Sentinel PSK
+	f.sendEncrypted("server/hello", map[string]any{"name": "Music Assistant"})
+	f.expect("client/hello")
+	f.sendEncrypted("server/activate", map[string]any{
+		"activities": []string{"pairing"}, "active_roles": []string{}, "pairing": map[string]string{"method": "pairing_psk"},
+	})
+	abort := f.expect("pair/abort")
+	if abort["reason"] != "method_not_supported" || abort["pairing_index"] != float64(1) {
+		t.Errorf("pair/abort = %v", abort)
+	}
+}
+
+func TestPlaybackWithoutPairingNeedsUnpairedAccess(t *testing.T) {
+	_, srv := newTestPlayer(t, 40, false)
+	f := connectFakeServer(t, srv)
+	f.sendEncrypted("server/hello", map[string]any{"name": "Music Assistant"})
+	hello := f.expect("client/hello")
+	if hello["unpaired_access"].(map[string]any)["enabled"] != false {
+		t.Errorf("unpaired_access = %v", hello["unpaired_access"])
+	}
+	f.sendEncrypted("server/activate", map[string]any{"activities": []string{"playback"}, "active_roles": []string{"player@v1"}})
+	if bye := f.expect("client/goodbye"); bye["reason"] != "pairing_required" {
+		t.Errorf("goodbye = %v, want pairing_required", bye)
+	}
+}
+
+func TestActivationOfAnUnknownRoleIsUnauthorized(t *testing.T) {
+	_, srv := newTestPlayer(t, 40, true)
+	f := connectFakeServer(t, srv)
+	f.sendEncrypted("server/hello", map[string]any{"name": "Music Assistant"})
+	f.expect("client/hello")
+	f.sendEncrypted("server/activate", map[string]any{"activities": []string{"playback"}, "active_roles": []string{"source@v1"}})
+	if bye := f.expect("client/goodbye"); bye["reason"] != "unauthorized" {
+		t.Errorf("goodbye = %v, want unauthorized", bye)
+	}
+}
+
+func TestPairedSessionMayNotPair(t *testing.T) {
+	p, srv := newTestPlayer(t, 40, false)
+	f, _ := pairViaToken(t, p, srv, nil)
+	f.sendEncrypted("server/activate", map[string]any{"activities": []string{"pairing"}, "active_roles": []string{}, "pairing": map[string]string{"method": "pairing_psk"}})
+	if bye := f.expect("client/goodbye"); bye["reason"] != "unauthorized" {
+		t.Errorf("goodbye = %v", bye)
+	}
+}
+
+func TestUnpairForgetsTheRecord(t *testing.T) {
+	p, srv := newTestPlayer(t, 40, false)
+	f, lt := pairViaToken(t, p, srv, nil)
+	f.sendEncrypted("server/unpair", map[string]any{})
+	if bye := f.expect("client/goodbye"); bye["reason"] != "unpaired" {
+		t.Errorf("goodbye = %v", bye)
+	}
+	if _, _, ok := p.store.Match(pskCategoryLongTerm, pskID(lt)); ok {
+		t.Error("the record must be gone after server/unpair")
+	}
+	f.expectClosed()
+}
+
+func TestAbortKeepsNoRecord(t *testing.T) {
+	p, srv := newTestPlayer(t, 40, false)
+	_, pairingPSK, err := parsePairingToken(pairingToken(p.identity.PublicKey().Bytes(), p.store.PairingPSK()))
+	mustNoise(t, err)
+	f := connectFakeServer(t, srv)
+	f.sendEncrypted("server/hello", map[string]any{"name": "Music Assistant"})
+	f.expect("client/hello")
+	f.rehandshake(pairingPSK, pskCategoryPairing)
+	f.sendEncrypted("server/activate", map[string]any{"activities": []string{"pairing"}, "active_roles": []string{}, "pairing": map[string]string{"method": "pairing_psk"}})
+	f.expect("client/pair-init")
+	f.expect("client/pair-finalize")
+	f.sendEncrypted("pair/abort", map[string]string{"reason": "user_cancelled"})
+	f.sendEncrypted("server/pair-finalize", map[string]any{}) // a late confirmation after the abort
+	f.sendEncrypted("server/activate", map[string]any{"activities": []string{}, "active_roles": []string{}})
+	_ = f.c.conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	var one [1]byte
+	if n, err := f.c.br.Read(one[:]); err == nil {
+		t.Errorf("the player sent %d bytes after an abort and a late confirmation", n)
+	}
+	if p.store.RecordCount() != 0 {
+		t.Error("an aborted pairing must not leave a record")
 	}
 }
