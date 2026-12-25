@@ -32,6 +32,8 @@ func main() {
 	mpdPassword := flag.String("mpd-password", "", "MPD password, used to pause music while answering")
 	ringGlob := flag.String("ring", "/sys/bus/i2c/devices/2-003[2-5]/all_leds", "files of the four LED chips of the ring")
 	patternDir := flag.String("ring-patterns", "/usr/local/etc/ledd", "directory with the ring patterns (NAME.animation)")
+	sendspinAddr := flag.String("sendspin", "", "address of the Sendspin client endpoint, e.g. :8928; empty disables it")
+	sendspinKey := flag.String("sendspin-key", "/var/lib/echosat/sendspin.key", "file with the Sendspin identity (a Curve25519 private key)")
 	micPath := flag.String("mic", "/tmp/spy", "FIFO with 16 kHz mono s16 microphone audio")
 	detector := flag.String("detector", "", "wake word detector program, started as: program model cutoff host port id")
 	modelDir := flag.String("wake-word-dir", "", "directory with the wake word models (NAME.tflite and NAME.json)")
@@ -108,7 +110,20 @@ func main() {
 	dets.Start(ctx)
 	go ring.Run(ctx)
 
-	errc := make(chan error, 2)
+	errc := make(chan error, 3)
+	if *sendspinAddr != "" {
+		identity, err := loadIdentity(*sendspinKey)
+		if err != nil {
+			logger.Fatalf("sendspin: %v", err)
+		}
+		ln, err := net.Listen("tcp", *sendspinAddr)
+		if err != nil {
+			logger.Fatalf("listen sendspin: %v", err)
+		}
+		logger.Printf("sendspin client %s on %s", clientID(identity), *sendspinAddr)
+		player := &sendspinPlayer{log: logger, identity: identity}
+		go func() { errc <- player.serve(ln) }()
+	}
 	go func() { errc <- sat.serve(apiLn) }()
 	go func() { errc <- sat.serveWake(wakeLn) }()
 	go sat.refreshSensors(ctx, sensorInterval)
