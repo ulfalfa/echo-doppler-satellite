@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // wsTestClient is a bare-bones WebSocket client over a raw connection.
@@ -25,6 +26,7 @@ func dialWS(t *testing.T, srv *httptest.Server, extraHeaders string) (*wsTestCli
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second)) // a test that waits for a message that never comes fails instead of hanging
 	req := "GET /sendspin HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
 		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n" + extraHeaders + "\r\n"
 	if _, err := conn.Write([]byte(req)); err != nil {

@@ -121,7 +121,7 @@ func main() {
 			logger.Fatalf("listen sendspin: %v", err)
 		}
 		logger.Printf("sendspin client %s on %s", clientID(identity), *sendspinAddr)
-		player := &sendspinPlayer{log: logger, identity: identity}
+		player := &sendspinPlayer{log: logger, identity: identity, cfg: cfg, plat: plat}
 		go func() { errc <- player.serve(ln) }()
 	}
 	go func() { errc <- sat.serve(apiLn) }()
