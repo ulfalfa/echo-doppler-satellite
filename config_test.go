@@ -129,3 +129,22 @@ func TestAnnouncementWithoutMediaFails(t *testing.T) {
 		t.Errorf("played = %v, want nothing", played)
 	}
 }
+
+func TestAnnouncementThatStartsAConversationListensAfterwards(t *testing.T) {
+	sat, _, ha := subscribedHA(t)
+	ha.subscribeVoice()
+	waitFor(t, "subscription", func() bool { return sat.activeClient() != nil })
+	req := announceRequest("http://ha/question.mp3", "")
+	req.boolean(4, true) // start_conversation
+	ha.send(msgAnnounceRequest, req)
+	if _, err := parseMessage(ha.expect(msgVoiceAnnounceFinished)); err != nil {
+		t.Fatal(err)
+	}
+	m, err := parseMessage(ha.expect(msgVoiceRequest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.boolean(1) {
+		t.Error("voice request after the question: start = false")
+	}
+}

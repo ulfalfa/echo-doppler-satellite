@@ -53,12 +53,22 @@ func (s *satellite) handleWake(conn net.Conn) {
 func (s *satellite) startVoiceSession(phrase string) {
 	sub := s.mic.subscribe()
 	go func() {
-		err := s.runVoice(sub, phrase)
-		switch {
-		case errors.Is(err, context.Canceled):
-			s.log.Printf("voice: session interrupted by a new wake-up")
-		case err != nil:
-			s.log.Printf("voice: %v", err)
+		conversation := ""
+		for {
+			followUp, err := s.runVoice(sub, phrase, conversation)
+			switch {
+			case errors.Is(err, context.Canceled):
+				s.log.Printf("voice: session interrupted by a new wake-up")
+			case err != nil:
+				s.log.Printf("voice: %v", err)
+			}
+			if err != nil || followUp == "" {
+				return
+			}
+			// Home Assistant asked a question: listen again without a wake word
+			s.log.Printf("voice: listening for the answer to the follow-up question")
+			conversation = followUp
+			sub = s.mic.subscribe()
 		}
 	}()
 }

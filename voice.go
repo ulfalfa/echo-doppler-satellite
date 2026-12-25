@@ -41,6 +41,8 @@ const (
 	ledSpeaking  = "active-talking"
 	ledError     = "error"
 	ledOff       = "off"
+
+	errNoSpeech = "stt-no-text-recognized" // Home Assistant's error code for a turn without speech
 )
 
 var (
@@ -142,11 +144,16 @@ func (c *clientConn) deliverEvent(payload []byte) error {
 	return nil
 }
 
-func (c *clientConn) sendVoiceStart(phrase string) error {
+// sendVoiceStart asks Home Assistant to start a pipeline. A non-empty
+// conversationID continues the conversation of the previous turn.
+func (c *clientConn) sendVoiceStart(phrase, conversationID string) error {
 	var settings pbWriter
 	settings.float32(3, 1.0) // volume_multiplier
 	var w pbWriter
 	w.boolean(1, true) // start
+	if conversationID != "" {
+		w.str(2, conversationID)
+	}
 	w.message(4, &settings)
 	w.str(5, phrase)
 	return c.send(msgVoiceRequest, &w)
@@ -215,6 +222,9 @@ type activeSession struct {
 	cancel   context.CancelFunc
 	done     chan struct{} // closed when the session has completely ended
 	speaking atomic.Bool   // the answer is being prepared or spoken: a new wake-up may interrupt it
+
+	conversation string // the conversation this turn continues, empty for a first turn
+	followUp     string // set by the answer: the conversation to continue with another turn
 }
 
 // startVoice claims the voice session slot. While a session is only
@@ -252,6 +262,18 @@ func (s *satellite) startVoice() (*clientConn, *activeSession, context.Context, 
 	return c, a, ctx, nil
 }
 
+// stopVoice cancels the running voice session, if there is one, whatever
+// state it is in, and reports whether it did.
+func (s *satellite) stopVoice() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.current == nil {
+		return false
+	}
+	s.current.cancel()
+	return true
+}
+
 // endSessionOf stops the voice session that uses the connection c, which is
 // gone: it could not receive any more events.
 func (s *satellite) endSessionOf(c *clientConn) {
@@ -272,16 +294,19 @@ func (s *satellite) finishVoice(a *activeSession) {
 	close(a.done)
 }
 
-// runVoice handles one wake-up: it asks Home Assistant to start a pipeline,
-// streams the microphone audio, follows the events and plays the spoken
-// answer. It closes audio before returning and returns context.Canceled
-// when a later wake-up interrupted it.
-func (s *satellite) runVoice(audio io.ReadCloser, phrase string) error {
+// runVoice handles one turn of a conversation: it asks Home Assistant to
+// start a pipeline, streams the microphone audio, follows the events and
+// plays the spoken answer. It closes audio before returning and returns
+// context.Canceled when a later wake-up interrupted it. A non-empty
+// followUp is the conversation that Home Assistant wants to continue: the
+// caller runs another turn with it, without a wake word.
+func (s *satellite) runVoice(audio io.ReadCloser, phrase, conversationID string) (followUp string, err error) {
 	defer audio.Close()
 	c, active, ctx, err := s.startVoice()
 	if err != nil {
-		return err
+		return "", err
 	}
+	active.conversation = conversationID
 	// registered first, so that it runs last: a session that waits for this
 	// one starts only when everything here is cleaned up
 	defer s.finishVoice(active)
@@ -289,27 +314,27 @@ func (s *satellite) runVoice(audio io.ReadCloser, phrase string) error {
 	defer s.setMusicLevel(1)
 	sess, err := c.beginSession()
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer c.endSession(sess)
 	defer s.setLED(ledOff)
 
 	s.setLED(ledListening)
-	if err := c.sendVoiceStart(phrase); err != nil {
-		return fmt.Errorf("start voice pipeline: %w", err)
+	if err := c.sendVoiceStart(phrase, conversationID); err != nil {
+		return "", fmt.Errorf("start voice pipeline: %w", err)
 	}
 	select {
 	case resp := <-sess.responses:
 		if resp.failed {
-			return errors.New("home assistant refused to start the voice pipeline")
+			return "", errors.New("home assistant refused to start the voice pipeline")
 		}
 		if resp.port != 0 {
-			return fmt.Errorf("home assistant asked for UDP audio on port %d, which is not supported", resp.port)
+			return "", fmt.Errorf("home assistant asked for UDP audio on port %d, which is not supported", resp.port)
 		}
 	case <-time.After(responseTimeout):
-		return errors.New("home assistant did not answer the voice start request")
+		return "", errors.New("home assistant did not answer the voice start request")
 	case <-ctx.Done():
-		return ctx.Err()
+		return "", ctx.Err()
 	}
 
 	stop := make(chan struct{})
@@ -331,7 +356,13 @@ func (s *satellite) runVoice(audio io.ReadCloser, phrase string) error {
 		}
 	}()
 
-	return s.followEvents(ctx, c, sess, active, stopAudio)
+	if err := s.followEvents(ctx, c, sess, active, stopAudio); err != nil {
+		return "", err
+	}
+	if ctx.Err() != nil { // interrupted while the answer played: the new session replaces this one
+		return "", ctx.Err()
+	}
+	return active.followUp, nil
 }
 
 func (s *satellite) followEvents(ctx context.Context, c *clientConn, sess *voiceSession, active *activeSession, stopAudio func()) error {
@@ -377,6 +408,9 @@ func (s *satellite) handleEvent(ctx context.Context, c *clientConn, active *acti
 		s.setLED(ledThinking)
 	case evIntentEnd:
 		s.log.Printf("voice: answer %q", ev.data["speech"])
+		if ev.data["continue_conversation"] == "1" {
+			active.followUp = ev.data["conversation_id"]
+		}
 	case evWakeRejected:
 		s.log.Printf("voice: wake word rejected by home assistant")
 	case evTTSStart:
@@ -391,6 +425,10 @@ func (s *satellite) handleEvent(ctx context.Context, c *clientConn, active *acti
 		}
 	case evError:
 		stopAudio()
+		if active.conversation != "" && ev.data["code"] == errNoSpeech {
+			s.log.Printf("voice: nobody answered the follow-up question")
+			return true, nil
+		}
 		s.setLED(ledError)
 		time.Sleep(time.Second)
 		return true, fmt.Errorf("assist error %s: %s", ev.data["code"], ev.data["message"])

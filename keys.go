@@ -85,11 +85,16 @@ func (s *satellite) watchActionButton(r io.Reader) {
 }
 
 // actionButton reports the event to Home Assistant; a short press also
-// starts a voice session, like saying the wake word.
+// starts a voice session, like saying the wake word, or stops the one that
+// is running.
 func (s *satellite) actionButton(kind string) {
 	s.log.Printf("action button: %s", kind)
 	s.fireEvent(actionButtonEntityKey, kind)
 	if kind != eventPress {
+		return
+	}
+	if s.stopVoice() {
+		s.log.Printf("action button: voice session stopped")
 		return
 	}
 	if s.mic.Muted() {

@@ -27,8 +27,8 @@ func TestHandshake(t *testing.T) {
 	if info.str(2) != "echo-test" || info.str(3) != "AA:BB:CC:DD:EE:FF" || info.str(13) != "Echo Test" {
 		t.Errorf("device info: name=%q mac=%q friendly=%q", info.str(2), info.str(3), info.str(13))
 	}
-	if got := info.uvarint(17); got != featureVoiceAssistant|featureAPIAudio|featureAnnounce {
-		t.Errorf("voice feature flags = %d, want %d", got, featureVoiceAssistant|featureAPIAudio|featureAnnounce)
+	if got := info.uvarint(17); got != featureVoiceAssistant|featureAPIAudio|featureAnnounce|featureStartConversation {
+		t.Errorf("voice feature flags = %d, want %d", got, featureVoiceAssistant|featureAPIAudio|featureAnnounce|featureStartConversation)
 	}
 
 	ha.send(msgListEntitiesRequest, nil)

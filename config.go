@@ -53,13 +53,15 @@ func (c *clientConn) setVoiceConfig(payload []byte) error {
 const announceTimeout = 2 * time.Minute
 
 // announce answers VoiceAssistantAnnounceRequest: play the optional chime
-// and the message, then report that playback has finished.
+// and the message, then report that playback has finished. When Home
+// Assistant asks to start a conversation, the device listens for the answer
+// afterwards, as if the wake word had been said.
 func (c *clientConn) announce(payload []byte) error {
 	m, err := parseMessage(payload)
 	if err != nil {
 		return fmt.Errorf("parse announcement: %w", err)
 	}
-	media, chime := m.str(1), m.str(3)
+	media, chime, startConversation := m.str(1), m.str(3), m.boolean(4)
 	go func() {
 		if media == "" {
 			c.sat.log.Printf("announcement without media ignored")
@@ -69,9 +71,17 @@ func (c *clientConn) announce(payload []byte) error {
 			return
 		}
 		c.sat.setLED(ledSpeaking)
-		defer c.sat.setLED(ledOff)
-		defer c.sat.setMusicLevel(1)
 		c.sat.speak(context.Background(), c, chime, media)
+		c.sat.setMusicLevel(1)
+		c.sat.setLED(ledOff)
+		if !startConversation {
+			return
+		}
+		if c.sat.mic.Muted() {
+			c.sat.log.Printf("announcement: microphone is muted, no conversation started")
+			return
+		}
+		c.sat.startVoiceSession("")
 	}()
 	return nil
 }

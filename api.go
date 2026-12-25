@@ -59,9 +59,10 @@ const (
 
 // Voice assistant feature flags announced in DeviceInfoResponse.
 const (
-	featureVoiceAssistant = 1 << 0
-	featureAPIAudio       = 1 << 2
-	featureAnnounce       = 1 << 4
+	featureVoiceAssistant    = 1 << 0
+	featureAPIAudio          = 1 << 2
+	featureAnnounce          = 1 << 4
+	featureStartConversation = 1 << 5
 )
 
 // Flag in SubscribeVoiceAssistantRequest: the server wants audio over the API.
@@ -266,7 +267,7 @@ func (c *clientConn) deviceInfo() *pbWriter {
 	w.str(6, cfg.model)
 	w.str(12, "Amazon")
 	w.str(13, cfg.friendlyName)
-	w.uvarint(17, featureVoiceAssistant|featureAPIAudio|featureAnnounce)
+	w.uvarint(17, featureVoiceAssistant|featureAPIAudio|featureAnnounce|featureStartConversation)
 	return &w
 }
 

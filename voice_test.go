@@ -18,8 +18,14 @@ func startVoice(t *testing.T, sat *satellite, ha *fakeHA, mic io.ReadCloser) cha
 	ha.subscribeVoice()
 	waitFor(t, "subscription", func() bool { return sat.activeClient() != nil })
 	done := make(chan error, 1)
-	go func() { done <- sat.runVoice(mic, "jarvis") }()
+	go func() { done <- runVoiceOnce(sat, mic, "jarvis") }()
 	return done
+}
+
+// runVoiceOnce runs a first turn and ignores the follow-up conversation.
+func runVoiceOnce(sat *satellite, audio io.ReadCloser, phrase string) error {
+	_, err := sat.runVoice(audio, phrase, "")
+	return err
 }
 
 func result(t *testing.T, done chan error) error {
@@ -193,7 +199,7 @@ func TestUDPAudioRequestIsRejected(t *testing.T) {
 
 func TestNoClient(t *testing.T) {
 	sat := newSatelliteForTest(t, &fakePlatform{})
-	err := sat.runVoice(io.NopCloser(bytes.NewReader(nil)), "jarvis")
+	err := runVoiceOnce(sat, io.NopCloser(bytes.NewReader(nil)), "jarvis")
 	if !errors.Is(err, errNoClient) {
 		t.Errorf("err = %v, want errNoClient", err)
 	}
@@ -207,7 +213,7 @@ func TestSecondSessionIsRefusedWhileBusy(t *testing.T) {
 	done := startVoice(t, sat, ha, pr)
 	ha.expect(msgVoiceRequest)
 
-	err := sat.runVoice(io.NopCloser(bytes.NewReader(nil)), "jarvis")
+	err := runVoiceOnce(sat, io.NopCloser(bytes.NewReader(nil)), "jarvis")
 	if !errors.Is(err, errVoiceBusy) {
 		t.Errorf("err = %v, want errVoiceBusy", err)
 	}
@@ -256,7 +262,7 @@ func TestWakeUpInterruptsTheSpokenAnswer(t *testing.T) {
 	waitFor(t, "the answer to be playing", func() bool { return plat.playing() == 1 })
 
 	second := make(chan error, 1)
-	go func() { second <- sat.runVoice(io.NopCloser(bytes.NewReader(nil)), "second") }()
+	go func() { second <- runVoiceOnce(sat, io.NopCloser(bytes.NewReader(nil)), "second") }()
 	acceptStart(t, ha, "second") // the new session starts after the old one ended
 	if err := result(t, first); !errors.Is(err, context.Canceled) {
 		t.Errorf("first session ended with %v, want context.Canceled", err)
@@ -284,7 +290,7 @@ func TestWakeUpDoesNotInterruptBeforeTheAnswer(t *testing.T) {
 	ha.send(msgVoiceEvent, eventFrame(evRunStart))
 	ha.send(msgVoiceEvent, eventFrame(evIntentStart)) // thinking, nothing spoken yet
 
-	err := sat.runVoice(io.NopCloser(bytes.NewReader(nil)), "second")
+	err := runVoiceOnce(sat, io.NopCloser(bytes.NewReader(nil)), "second")
 	if !errors.Is(err, errVoiceBusy) {
 		t.Errorf("second session: %v, want errVoiceBusy", err)
 	}
@@ -342,5 +348,96 @@ func TestSpeechTurnsTheMusicDownAndUpAgain(t *testing.T) {
 	defer mu.Unlock()
 	if want := []float64{duckListening, 0, 1}; !reflect.DeepEqual(levels, want) {
 		t.Errorf("music levels = %v, want %v: lower while listening, silent while speaking, full again after", levels, want)
+	}
+}
+
+func TestFollowUpQuestionContinuesConversation(t *testing.T) {
+	plat := &fakePlatform{}
+	sat := newSatelliteForTest(t, plat)
+	ha := connectHA(t, sat)
+
+	ha.subscribeVoice()
+	waitFor(t, "subscription", func() bool { return sat.activeClient() != nil })
+	type turn struct {
+		followUp string
+		err      error
+	}
+	first := make(chan turn, 1)
+	go func() {
+		f, err := sat.runVoice(io.NopCloser(bytes.NewReader(nil)), "jarvis", "")
+		first <- turn{f, err}
+	}()
+	acceptStart(t, ha, "jarvis")
+	readAudio(t, ha)
+	ha.send(msgVoiceEvent, eventFrame(evRunStart))
+	ha.send(msgVoiceEvent, eventFrame(evIntentEnd, "speech", "Welches Licht?", "continue_conversation", "1", "conversation_id", "conv-42"))
+	ha.send(msgVoiceEvent, eventFrame(evTTSStart))
+	ha.send(msgVoiceEvent, eventFrame(evTTSEnd, "url", "http://ha.local:8123/api/tts_proxy/q.mp3"))
+	ha.expect(msgVoiceAnnounceFinished)
+	ha.send(msgVoiceEvent, eventFrame(evRunEnd))
+
+	select {
+	case got := <-first:
+		if got.err != nil || got.followUp != "conv-42" {
+			t.Fatalf("first turn = (%q, %v), want (conv-42, nil)", got.followUp, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first turn did not return")
+	}
+
+	// the follow-up turn carries the conversation and ends quietly when nobody answers
+	second := make(chan turn, 1)
+	go func() {
+		f, err := sat.runVoice(io.NopCloser(bytes.NewReader(nil)), "jarvis", "conv-42")
+		second <- turn{f, err}
+	}()
+	m, err := parseMessage(ha.expect(msgVoiceRequest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.str(2) != "conv-42" {
+		t.Errorf("conversation id = %q, want conv-42", m.str(2))
+	}
+	ha.send(msgVoiceResponse, nil)
+	readAudio(t, ha)
+	ha.send(msgVoiceEvent, eventFrame(evRunStart))
+	ha.send(msgVoiceEvent, eventFrame(evError, "code", errNoSpeech, "message", "no text"))
+	select {
+	case got := <-second:
+		if got.err != nil || got.followUp != "" {
+			t.Fatalf("follow-up turn = (%q, %v), want (empty, nil)", got.followUp, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("follow-up turn did not return")
+	}
+	for _, led := range sessionLEDs(sat) {
+		if led == ledError {
+			t.Errorf("a follow-up without an answer showed the error pattern")
+		}
+	}
+}
+
+func TestActionButtonStopsRunningSession(t *testing.T) {
+	plat := &fakePlatform{}
+	sat := newSatelliteForTest(t, plat)
+	ha := connectHA(t, sat)
+
+	pr, pw := io.Pipe() // microphone that never ends on its own
+	defer pw.Close()
+	done := make(chan error, 1)
+	ha.subscribeVoice()
+	waitFor(t, "subscription", func() bool { return sat.activeClient() != nil })
+	go func() {
+		_, err := sat.runVoice(pr, "jarvis", "")
+		done <- err
+	}()
+	acceptStart(t, ha, "jarvis")
+
+	sat.actionButton(eventPress)
+	if err := result(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("runVoice = %v, want context.Canceled", err)
+	}
+	if sat.stopVoice() {
+		t.Error("a session is still registered after the stop")
 	}
 }
