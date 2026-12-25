@@ -118,7 +118,8 @@ func TestChimePlaysOnlyWhenEnabled(t *testing.T) {
 
 	c.enabled.Store(true)
 	c.play(chimeWake)
-	waitFor(t, "the chime to be written", func() bool { return sink.written() == len(c.sounds[chimeWake]) })
+	padded := len(c.sounds[chimeWake]) + len(renderTones(ringRate, 0, []toneStep{{ms: chimePadMS}}))
+	waitFor(t, "the chime to be written", func() bool { return sink.written() == padded })
 	select {
 	case <-sink.closed:
 	case <-time.After(2 * time.Second):
@@ -144,7 +145,7 @@ func TestMuteChimeFollowsTheEntity(t *testing.T) {
 	sat.chimes.linger = time.Millisecond
 	sat.chimes.openSink = func(pcmFormat) (pcmSink, error) { return sink, nil }
 	sat.muteButtonChanged(true, true)
-	waitFor(t, "the mute chime", func() bool { return sink.written() == len(sat.chimes.sounds[chimeMute]) })
+	waitFor(t, "the mute chime", func() bool { return sink.written() > len(sat.chimes.sounds[chimeMute]) })
 }
 
 func TestLastTextsAreCutToWhatHomeAssistantKeeps(t *testing.T) {

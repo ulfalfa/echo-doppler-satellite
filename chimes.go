@@ -56,6 +56,9 @@ const (
 const (
 	chimePeak   = 0.35
 	chimeLinger = 1500 * time.Millisecond // the sink of the Echo plays about a second behind what is written
+	// paplay starts to play only when its buffer is full (sinkLatencyMS), so a sound
+	// that is shorter would never be heard: it is followed by this much silence.
+	chimePadMS = 4 * sinkLatencyMS
 )
 
 // chimePlayer plays the short sounds that answer wake-ups and the mute button.
@@ -93,7 +96,7 @@ func (c *chimePlayer) write(pcm []byte) {
 		return
 	}
 	defer sink.Close() // ends the playback: the sound must have been played by then
-	if _, err := sink.Write(pcm); err != nil {
+	if _, err := sink.Write(append(pcm[:len(pcm):len(pcm)], renderTones(ringRate, 0, []toneStep{{ms: chimePadMS}})...)); err != nil {
 		c.log.Printf("chime: play: %v", err)
 		return
 	}
