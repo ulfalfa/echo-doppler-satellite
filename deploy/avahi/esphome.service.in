@@ -1,0 +1,14 @@
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group>
+  <name>echo-satellite</name>
+  <service>
+    <type>_esphomelib._tcp</type>
+    <port>6053</port>
+    <txt-record>mac=@MAC@</txt-record>
+    <txt-record>version=2026.11.0</txt-record>
+    <txt-record>platform=ESP32</txt-record>
+    <txt-record>board=echo-doppler</txt-record>
+    <txt-record>network=wifi</txt-record>
+  </service>
+</service-group>

@@ -6,3 +6,4 @@ bench/*-arm
 bench/*.log
 bench/models/
 /echosat
+deploy/build/
