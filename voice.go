@@ -140,13 +140,13 @@ func (c *clientConn) deliverEvent(payload []byte) error {
 	return nil
 }
 
-func (c *clientConn) sendVoiceStart(wakeWord string) error {
+func (c *clientConn) sendVoiceStart(phrase string) error {
 	var settings pbWriter
 	settings.float32(3, 1.0) // volume_multiplier
 	var w pbWriter
 	w.boolean(1, true) // start
 	w.message(4, &settings)
-	w.str(5, wakeWord)
+	w.str(5, phrase)
 	return c.send(msgVoiceRequest, &w)
 }
 
@@ -229,7 +229,7 @@ func (s *satellite) finishVoice() {
 // runVoice handles one wake-word event: it asks Home Assistant to start a
 // pipeline, streams the microphone audio, follows the events and plays the
 // spoken answer. It closes audio before returning.
-func (s *satellite) runVoice(audio io.ReadCloser) error {
+func (s *satellite) runVoice(audio io.ReadCloser, phrase string) error {
 	defer audio.Close()
 	c, err := s.startVoice()
 	if err != nil {
@@ -244,7 +244,7 @@ func (s *satellite) runVoice(audio io.ReadCloser) error {
 	defer s.setLED(ledOff)
 
 	s.setLED(ledListening)
-	if err := c.sendVoiceStart(s.wakeWord); err != nil {
+	if err := c.sendVoiceStart(phrase); err != nil {
 		return fmt.Errorf("start voice pipeline: %w", err)
 	}
 	select {
@@ -317,7 +317,7 @@ func (s *satellite) handleEvent(c *clientConn, ev voiceEvent, stopAudio func()) 
 		stopAudio()
 		if url := ev.data["url"]; url != "" {
 			s.setLED(ledSpeaking)
-			s.speak(c, url)
+			s.speak(c, "", url)
 		} else {
 			s.log.Printf("voice: tts end without url: %v", ev.data)
 		}
@@ -332,14 +332,14 @@ func (s *satellite) handleEvent(c *clientConn, ev voiceEvent, stopAudio func()) 
 	return false, nil
 }
 
-// speak plays the answer and tells Home Assistant when it is finished.
-func (s *satellite) speak(c *clientConn, url string) {
+// speak plays the given URLs and tells Home Assistant when it is finished.
+func (s *satellite) speak(c *clientConn, urls ...string) {
 	resume := s.plat.PauseMusic()
 	defer resume()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), announceTimeout)
 	defer cancel()
 	success := true
-	if err := s.plat.PlayURL(ctx, url); err != nil {
+	if err := s.playAll(ctx, urls...); err != nil {
 		s.log.Printf("voice: play answer: %v", err)
 		success = false
 	}

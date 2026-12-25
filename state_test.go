@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -76,30 +77,39 @@ func TestRestoreStateAppliesSettings(t *testing.T) {
 	cutoff, volume := 0.93, 35
 	plat := &fakePlatform{volume: 100}
 	hub := newHubForTest()
-	restoreState(persistedState{MicMuted: true, WakeCutoff: &cutoff, Volume: &volume}, plat, hub, discardLogger())
+	dets, _ := newDetectorsForTest(hub)
+	restoreState(persistedState{MicMuted: true, WakeCutoff: &cutoff, Volume: &volume, ActiveWakeWords: []string{"alexa", "okay_nabu"}}, plat, hub, dets, []string{"hey_jarvis"}, discardLogger())
 	if calls := plat.micMuteCalls(); len(calls) != 1 || !calls[0] {
 		t.Errorf("DSP mute calls = %v, want [true]", calls)
 	}
-	if !hub.Muted() || hub.Cutoff() != 0.93 || len(plat.volumeSet) != 1 || plat.volumeSet[0] != 35 {
-		t.Errorf("muted=%v cutoff=%v volume set=%v", hub.Muted(), hub.Cutoff(), plat.volumeSet)
+	if !hub.Muted() || dets.Cutoff() != 0.93 || len(plat.volumeSet) != 1 || plat.volumeSet[0] != 35 {
+		t.Errorf("muted=%v cutoff=%v volume set=%v", hub.Muted(), dets.Cutoff(), plat.volumeSet)
+	}
+	if got := dets.Active(); !reflect.DeepEqual(got, []string{"alexa", "okay_nabu"}) {
+		t.Errorf("active wake words = %v", got)
 	}
 }
 
 func TestRestoreStateLeavesDefaultsAlone(t *testing.T) {
 	plat := &fakePlatform{volume: 100}
 	hub := newHubForTest()
-	restoreState(persistedState{}, plat, hub, discardLogger())
-	if hub.Muted() || hub.Cutoff() != 0.97 || len(plat.volumeSet) != 0 {
-		t.Errorf("muted=%v cutoff=%v volume set=%v, want defaults", hub.Muted(), hub.Cutoff(), plat.volumeSet)
+	dets, _ := newDetectorsForTest(hub)
+	restoreState(persistedState{}, plat, hub, dets, []string{"hey_jarvis"}, discardLogger())
+	if hub.Muted() || dets.Cutoff() != 0.97 || len(plat.volumeSet) != 0 {
+		t.Errorf("muted=%v cutoff=%v volume set=%v, want defaults", hub.Muted(), dets.Cutoff(), plat.volumeSet)
+	}
+	if got := dets.Active(); !reflect.DeepEqual(got, []string{"hey_jarvis"}) {
+		t.Errorf("active wake words = %v, want the default", got)
 	}
 }
 
 func TestRestoreStateIgnoresOutOfRangeCutoff(t *testing.T) {
 	bad := 0.2
 	hub := newHubForTest()
-	restoreState(persistedState{WakeCutoff: &bad}, &fakePlatform{}, hub, discardLogger())
-	if hub.Cutoff() != 0.97 {
-		t.Errorf("cutoff = %v, want the default 0.97", hub.Cutoff())
+	dets, _ := newDetectorsForTest(hub)
+	restoreState(persistedState{WakeCutoff: &bad}, &fakePlatform{}, hub, dets, []string{"hey_jarvis"}, discardLogger())
+	if dets.Cutoff() != 0.97 {
+		t.Errorf("cutoff = %v, want the recommended 0.97", dets.Cutoff())
 	}
 }
 

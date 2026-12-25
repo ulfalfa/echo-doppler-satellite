@@ -71,10 +71,10 @@ func (s *satellite) buildEntities() []entity {
 		numberEntity{
 			entityMeta: entityMeta{key: wakeCutoffEntityKey, objectID: "wake_word_cutoff", name: "Wake Word Cutoff", icon: "mdi:tune", category: categoryConfig},
 			min:        wakeCutoffMin, max: wakeCutoffMax, step: 0.01,
-			get: func() (float32, error) { return float32(s.mic.Cutoff()), nil },
+			get: func() (float32, error) { return float32(s.detectors.Cutoff()), nil },
 			set: func(v float32) error {
 				cutoff := math.Round(float64(v)*100) / 100
-				s.mic.SetCutoff(cutoff)
+				s.detectors.SetCutoff(cutoff)
 				s.remember(func(st *persistedState) { st.WakeCutoff = &cutoff })
 				s.log.Printf("wake word cutoff: %.2f", cutoff)
 				return nil

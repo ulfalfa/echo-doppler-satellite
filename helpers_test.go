@@ -80,7 +80,12 @@ func newSatelliteForTest(t *testing.T, plat platform) *satellite {
 	t.Helper()
 	cfg := deviceConfig{name: "echo-test", friendlyName: "Echo Test", macAddress: "AA:BB:CC:DD:EE:FF", model: "test", version: "2026.11.0", serverInfo: "echosat test"}
 	store := newStateStore(filepath.Join(t.TempDir(), "state.json"), persistedState{})
-	return newSatellite(cfg, plat, newHubForTest(), store, "jarvis", log.New(io.Discard, "", 0))
+	hub := newHubForTest()
+	dets, _ := newDetectorsForTest(hub)
+	if err := dets.SetActive([]string{"hey_jarvis"}); err != nil {
+		t.Fatal(err)
+	}
+	return newSatellite(cfg, plat, hub, dets, store, log.New(io.Discard, "", 0))
 }
 
 // connectHA wires a fake Home Assistant to the satellite.
@@ -244,4 +249,44 @@ func (p *fakePlatform) micMuteCalls() []bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]bool(nil), p.micMute...)
+}
+
+func newHubForTest() *micHub { return newMicHub(log.New(io.Discard, "", 0)) }
+
+var testModels = []wakeWordModel{
+	{ID: "alexa", Phrase: "Alexa", Languages: []string{"en"}, Path: "/m/alexa.tflite", Cutoff: 0.90},
+	{ID: "hey_jarvis", Phrase: "Hey Jarvis", Languages: []string{"en"}, Path: "/m/hey_jarvis.tflite", Cutoff: 0.97},
+	{ID: "hey_mycroft", Phrase: "Hey Mycroft", Languages: []string{"en"}, Path: "/m/hey_mycroft.tflite", Cutoff: 0.95},
+	{ID: "okay_nabu", Phrase: "Okay Nabu", Languages: []string{"en"}, Path: "/m/okay_nabu.tflite", Cutoff: 0.97},
+}
+
+// detectorStart records one start of a (fake) detector.
+type detectorStart struct {
+	id     string
+	cutoff float64
+}
+
+type detectorLog struct {
+	mu     sync.Mutex
+	starts []detectorStart
+}
+
+func (l *detectorLog) snapshot() []detectorStart {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]detectorStart(nil), l.starts...)
+}
+
+// newDetectorsForTest returns detectors whose "processes" only record their
+// start and run until they are stopped.
+func newDetectorsForTest(hub *micHub) (*detectors, *detectorLog) {
+	rec := &detectorLog{}
+	run := func(ctx context.Context, m wakeWordModel, cutoff float64, audio io.Reader) error {
+		rec.mu.Lock()
+		rec.starts = append(rec.starts, detectorStart{m.ID, cutoff})
+		rec.mu.Unlock()
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return newDetectors(log.New(io.Discard, "", 0), hub, testModels, 2, run), rec
 }

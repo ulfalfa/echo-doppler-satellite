@@ -15,7 +15,7 @@ func startVoice(t *testing.T, sat *satellite, ha *fakeHA, mic io.ReadCloser) cha
 	ha.subscribeVoice()
 	waitFor(t, "subscription", func() bool { return sat.activeClient() != nil })
 	done := make(chan error, 1)
-	go func() { done <- sat.runVoice(mic) }()
+	go func() { done <- sat.runVoice(mic, "jarvis") }()
 	return done
 }
 
@@ -45,7 +45,7 @@ func readAudio(t *testing.T, ha *fakeHA) (data []byte) {
 	}
 }
 
-func acceptStart(t *testing.T, ha *fakeHA) {
+func acceptStart(t *testing.T, ha *fakeHA, phrase string) {
 	t.Helper()
 	m, err := parseMessage(ha.expect(msgVoiceRequest))
 	if err != nil {
@@ -54,8 +54,8 @@ func acceptStart(t *testing.T, ha *fakeHA) {
 	if !m.boolean(1) {
 		t.Error("voice request: start = false")
 	}
-	if m.str(5) != "jarvis" {
-		t.Errorf("wake word phrase = %q, want jarvis", m.str(5))
+	if m.str(5) != phrase {
+		t.Errorf("wake word phrase = %q, want %q", m.str(5), phrase)
 	}
 	if m.uvarint(3) != 0 {
 		t.Errorf("flags = %d, want 0 (wake word already detected on the device)", m.uvarint(3))
@@ -71,7 +71,7 @@ func TestFullConversation(t *testing.T) {
 	mic := bytes.Repeat([]byte{0x11, 0x22}, 1500) // 3000 bytes, then EOF
 	done := startVoice(t, sat, ha, io.NopCloser(bytes.NewReader(mic)))
 
-	acceptStart(t, ha)
+	acceptStart(t, ha, "jarvis")
 	if got := readAudio(t, ha); !bytes.Equal(got, mic) {
 		t.Errorf("forwarded %d audio bytes, want %d identical bytes", len(got), len(mic))
 	}
@@ -114,7 +114,7 @@ func TestEndOfSpeechStopsAudio(t *testing.T) {
 
 	pr, pw := io.Pipe() // microphone that never ends on its own
 	done := startVoice(t, sat, ha, pr)
-	acceptStart(t, ha)
+	acceptStart(t, ha, "jarvis")
 
 	if _, err := pw.Write(bytes.Repeat([]byte{1}, 2048)); err != nil {
 		t.Fatal(err)
@@ -149,7 +149,7 @@ func TestAssistErrorEvent(t *testing.T) {
 	sat := newSatelliteForTest(t, plat)
 	ha := connectHA(t, sat)
 	done := startVoice(t, sat, ha, io.NopCloser(bytes.NewReader(make([]byte, 100))))
-	acceptStart(t, ha)
+	acceptStart(t, ha, "jarvis")
 	readAudio(t, ha)
 
 	ha.send(msgVoiceEvent, eventFrame(evError, "code", "stt-no-text-recognized", "message", "no text"))
@@ -191,7 +191,7 @@ func TestUDPAudioRequestIsRejected(t *testing.T) {
 
 func TestNoClient(t *testing.T) {
 	sat := newSatelliteForTest(t, &fakePlatform{})
-	err := sat.runVoice(io.NopCloser(bytes.NewReader(nil)))
+	err := sat.runVoice(io.NopCloser(bytes.NewReader(nil)), "jarvis")
 	if !errors.Is(err, errNoClient) {
 		t.Errorf("err = %v, want errNoClient", err)
 	}
@@ -205,7 +205,7 @@ func TestSecondSessionIsRefusedWhileBusy(t *testing.T) {
 	done := startVoice(t, sat, ha, pr)
 	ha.expect(msgVoiceRequest)
 
-	err := sat.runVoice(io.NopCloser(bytes.NewReader(nil)))
+	err := sat.runVoice(io.NopCloser(bytes.NewReader(nil)), "jarvis")
 	if !errors.Is(err, errVoiceBusy) {
 		t.Errorf("err = %v, want errVoiceBusy", err)
 	}
@@ -218,7 +218,7 @@ func TestPlaybackFailureIsReported(t *testing.T) {
 	sat := newSatelliteForTest(t, plat)
 	ha := connectHA(t, sat)
 	done := startVoice(t, sat, ha, io.NopCloser(bytes.NewReader(make([]byte, 64))))
-	acceptStart(t, ha)
+	acceptStart(t, ha, "jarvis")
 	readAudio(t, ha)
 	ha.send(msgVoiceEvent, eventFrame(evTTSEnd, "url", "http://x/y.mp3"))
 	finished, err := parseMessage(ha.expect(msgVoiceAnnounceFinished))

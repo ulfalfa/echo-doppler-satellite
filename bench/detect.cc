@@ -1,12 +1,13 @@
 // Wake word detector for the echosat satellite: reads 16 kHz mono s16 audio
-// from stdin and opens (and immediately closes) a TCP connection to
-// host:port whenever the wake word is heard.
+// from stdin and, whenever the wake word is heard, connects to host:port,
+// sends the wake word id and a newline, and closes the connection.
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "mww_core.h"
@@ -29,18 +30,22 @@ std::vector<uint8_t> ReadFile(const char* path) {
   return data;
 }
 
-void NotifyWake(const sockaddr_in& addr) {
+void NotifyWake(const sockaddr_in& addr, const std::string& id) {
   int fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0 || connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof addr) < 0)
+  if (fd < 0 || connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof addr) < 0) {
     perror("mww-detect: notify satellite");
+  } else {
+    const std::string line = id + "\n";
+    if (write(fd, line.data(), line.size()) < 0) perror("mww-detect: send wake word id");
+  }
   if (fd >= 0) close(fd);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 5) {
-    fprintf(stderr, "usage: %s model.tflite cutoff host port < audio.s16\n", argv[0]);
+  if (argc != 6) {
+    fprintf(stderr, "usage: %s model.tflite cutoff host port id < audio.s16\n", argv[0]);
     return 2;
   }
   std::vector<uint8_t> model = ReadFile(argv[1]);
@@ -75,8 +80,8 @@ int main(int argc, char** argv) {
       if (quiet_steps > 0) {
         quiet_steps--;
       } else if (detected) {
-        fprintf(stderr, "mww-detect: wake word detected\n");
-        NotifyWake(addr);
+        fprintf(stderr, "mww-detect: wake word %s detected\n", argv[5]);
+        NotifyWake(addr, argv[5]);
         ww.Reset();
         quiet_steps = kRefractorySteps;
       }

@@ -2,18 +2,11 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"io"
-	"log"
 	"net"
-	"os"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
-
-func newHubForTest() *micHub { return newMicHub(log.New(io.Discard, "", 0), 0.97) }
 
 func TestSubscriberReceivesMicrophoneAudio(t *testing.T) {
 	hub := newHubForTest()
@@ -78,34 +71,6 @@ func TestSlowSubscriberDoesNotBlockMicrophone(t *testing.T) {
 	}
 }
 
-func TestDetectorReceivesAudio(t *testing.T) {
-	hub := newHubForTest()
-	out := filepath.Join(t.TempDir(), "detector.out")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go hub.superviseDetector(ctx, detectorConfig{binary: "/bin/sh", prefix: []string{"-c", "cat > " + out + "; : "}})
-	time.Sleep(200 * time.Millisecond) // let the child start
-
-	audio := bytes.Repeat([]byte{1, 2, 3, 4}, micChunkBytes/2) // exactly 2 chunks
-	hub.pump(bytes.NewReader(audio))
-	waitFor(t, "detector to receive audio", func() bool {
-		data, err := os.ReadFile(out)
-		return err == nil && bytes.Equal(data, audio)
-	})
-}
-
-func TestDetectorIsRestarted(t *testing.T) {
-	hub := newHubForTest()
-	marker := filepath.Join(t.TempDir(), "starts")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go hub.superviseDetector(ctx, detectorConfig{binary: "/bin/sh", prefix: []string{"-c", "echo x >> " + marker}})
-	waitFor(t, "second start", func() bool {
-		data, _ := os.ReadFile(marker)
-		return strings.Count(string(data), "x") >= 2
-	})
-}
-
 func TestWakeConnectionStartsSessionWithMicrophoneAudio(t *testing.T) {
 	plat := &fakePlatform{}
 	sat := newSatelliteForTest(t, plat)
@@ -126,7 +91,10 @@ func TestWakeConnectionStartsSessionWithMicrophoneAudio(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer detector.Close()
-	acceptStart(t, ha)
+	if _, err := detector.Write([]byte("hey_jarvis\n")); err != nil {
+		t.Fatal(err)
+	}
+	acceptStart(t, ha, "Hey Jarvis")
 
 	// audio longer than the 3 s the detector forwards (3 s = 96000 bytes)
 	chunk := bytes.Repeat([]byte{5}, micChunkBytes)
@@ -167,32 +135,9 @@ func TestMutedMicrophoneDeliversNothing(t *testing.T) {
 		t.Error("subscriber received audio while muted")
 	default:
 	}
-	select {
-	case <-hub.detector:
-		t.Error("detector received audio while muted")
-	default:
-	}
 	hub.SetMuted(false)
 	hub.dispatch([]byte{4})
 	if got := <-sub.ch; len(got) != 1 || got[0] != 4 {
 		t.Errorf("after unmuting got %v, want [4]", got)
 	}
-}
-
-func TestCutoffChangeRestartsDetectorWithNewCutoff(t *testing.T) {
-	hub := newHubForTest()
-	marker := filepath.Join(t.TempDir(), "cutoffs")
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	// the cutoff becomes $0 of the script
-	go hub.superviseDetector(ctx, detectorConfig{binary: "/bin/sh", prefix: []string{"-c", `echo "$0 $1" >> ` + marker + "; sleep 30"}, suffix: []string{"127.0.0.1"}})
-	waitFor(t, "first start", func() bool {
-		data, _ := os.ReadFile(marker)
-		return strings.Contains(string(data), "0.97 127.0.0.1")
-	})
-	hub.SetCutoff(0.95)
-	waitFor(t, "restart with the new cutoff", func() bool {
-		data, _ := os.ReadFile(marker)
-		return strings.Contains(string(data), "0.95 127.0.0.1")
-	})
 }

@@ -7,8 +7,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"os/exec"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,28 +18,19 @@ const (
 	restartDelay   = 2 * time.Second
 )
 
-// micHub is the single reader of the microphone stream. It feeds the wake
-// word detector all the time and hands the same audio to whoever subscribed,
-// so a voice session is not limited to what the detector forwards.
+// micHub is the single reader of the microphone stream. It hands the same
+// audio to every subscriber: the wake word detectors, which listen all the
+// time, and voice sessions.
 type micHub struct {
-	log           *log.Logger
-	detector      chan []byte
-	cutoffChanged chan struct{}
-	softMuted     atomic.Bool // set from Home Assistant or by a button press
+	log       *log.Logger
+	softMuted atomic.Bool // set from Home Assistant or by a button press
 
-	mu     sync.Mutex
-	subs   map[*micSub]struct{}
-	cutoff float64
+	mu   sync.Mutex
+	subs map[*micSub]struct{}
 }
 
-func newMicHub(logger *log.Logger, cutoff float64) *micHub {
-	return &micHub{
-		log:           logger,
-		detector:      make(chan []byte, micQueueChunks),
-		cutoffChanged: make(chan struct{}, 1),
-		subs:          map[*micSub]struct{}{},
-		cutoff:        cutoff,
-	}
+func newMicHub(logger *log.Logger) *micHub {
+	return &micHub{log: logger, subs: map[*micSub]struct{}{}}
 }
 
 // SetMuted stops all microphone audio: neither the detector nor a running
@@ -49,24 +38,6 @@ func newMicHub(logger *log.Logger, cutoff float64) *micHub {
 func (h *micHub) SetMuted(muted bool) { h.softMuted.Store(muted) }
 
 func (h *micHub) Muted() bool { return h.softMuted.Load() }
-
-// SetCutoff changes the detection threshold. The detector reads it at
-// start, so it is restarted.
-func (h *micHub) SetCutoff(cutoff float64) {
-	h.mu.Lock()
-	h.cutoff = cutoff
-	h.mu.Unlock()
-	select {
-	case h.cutoffChanged <- struct{}{}:
-	default:
-	}
-}
-
-func (h *micHub) Cutoff() float64 {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.cutoff
-}
 
 // micSub is one subscriber's view of the microphone stream.
 type micSub struct {
@@ -110,15 +81,11 @@ func (s *micSub) Close() error {
 	return nil
 }
 
-// dispatch hands one chunk to the detector and all subscribers. A consumer
-// that does not keep up loses audio instead of stalling the microphone.
+// dispatch hands one chunk to all subscribers. A consumer that does not keep
+// up loses audio instead of stalling the microphone.
 func (h *micHub) dispatch(chunk []byte) {
 	if h.Muted() {
 		return
-	}
-	select {
-	case h.detector <- chunk:
-	default:
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -170,94 +137,6 @@ func (h *micHub) serveMic(ctx context.Context, path string) {
 		select {
 		case <-ctx.Done():
 		case <-time.After(restartDelay):
-		}
-	}
-}
-
-// detectorConfig describes the wake word detector child process. It reads
-// 16 kHz mono s16 audio on stdin and connects to the wake listener when it
-// hears the wake word. It is started as: binary prefix... cutoff suffix...
-type detectorConfig struct {
-	binary string
-	prefix []string
-	suffix []string
-}
-
-func (c detectorConfig) args(cutoff float64) []string {
-	args := append([]string(nil), c.prefix...)
-	args = append(args, strconv.FormatFloat(cutoff, 'f', 2, 64))
-	return append(args, c.suffix...)
-}
-
-// superviseDetector keeps the detector running until ctx ends.
-func (h *micHub) superviseDetector(ctx context.Context, cfg detectorConfig) {
-	for ctx.Err() == nil {
-		err := h.runDetector(ctx, cfg)
-		if ctx.Err() != nil {
-			return
-		}
-		h.log.Printf("detector stopped: %v, restarting", err)
-		select {
-		case <-ctx.Done():
-		case <-time.After(restartDelay):
-		}
-	}
-}
-
-func (h *micHub) runDetector(ctx context.Context, cfg detectorConfig) error {
-	// a cutoff change ends this run so that the next one picks it up
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	select {
-	case <-h.cutoffChanged:
-	default:
-	}
-	cmd := exec.CommandContext(ctx, cfg.binary, cfg.args(h.Cutoff())...)
-	cmd.Stdout = os.Stderr
-	cmd.Stderr = os.Stderr
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return fmt.Errorf("detector stdin: %w", err)
-	}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start %s: %w", cfg.binary, err)
-	}
-	h.drainDetectorQueue()
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-h.cutoffChanged:
-			cancel()
-		case <-done:
-		}
-	}()
-	go func() {
-		for {
-			select {
-			case chunk := <-h.detector:
-				if _, err := stdin.Write(chunk); err != nil {
-					return
-				}
-			case <-done:
-				return
-			}
-		}
-	}()
-	err = cmd.Wait()
-	close(done)
-	if err != nil {
-		return fmt.Errorf("%s: %w", cfg.binary, err)
-	}
-	return errors.New("detector exited")
-}
-
-// drainDetectorQueue drops audio that piled up while no detector ran.
-func (h *micHub) drainDetectorQueue() {
-	for {
-		select {
-		case <-h.detector:
-		default:
-			return
 		}
 	}
 }

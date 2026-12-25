@@ -14,9 +14,10 @@ import (
 // persistedState is what survives a restart of the satellite or the device.
 // Pointers mark values that were never set and keep their default.
 type persistedState struct {
-	MicMuted   bool     `json:"mic_muted"`
-	WakeCutoff *float64 `json:"wake_cutoff,omitempty"`
-	Volume     *int     `json:"volume,omitempty"`
+	MicMuted        bool     `json:"mic_muted"`
+	ActiveWakeWords []string `json:"active_wake_words,omitempty"`
+	WakeCutoff      *float64 `json:"wake_cutoff,omitempty"`
+	Volume          *int     `json:"volume,omitempty"`
 }
 
 // loadState reads the state file; a missing file is an empty state.
@@ -99,7 +100,7 @@ func (s *satellite) remember(change func(*persistedState)) {
 }
 
 // restoreState applies a saved state at startup, before audio flows.
-func restoreState(st persistedState, plat platform, mic *micHub, logger *log.Logger) {
+func restoreState(st persistedState, plat platform, mic *micHub, dets *detectors, defaultWakeWords []string, logger *log.Logger) {
 	if st.MicMuted {
 		mic.SetMuted(true)
 		if err := plat.SetMicMute(true); err != nil {
@@ -107,9 +108,21 @@ func restoreState(st persistedState, plat platform, mic *micHub, logger *log.Log
 		}
 		logger.Printf("state: microphone stays muted")
 	}
+	active := defaultWakeWords
+	if st.ActiveWakeWords != nil {
+		active = st.ActiveWakeWords
+	}
+	if err := dets.SetActive(active); err != nil {
+		logger.Printf("state: wake words %v not usable (%v), using the defaults %v", active, err, defaultWakeWords)
+		if err := dets.SetActive(defaultWakeWords); err != nil {
+			logger.Printf("state: default wake words not usable: %v", err)
+		}
+	} else {
+		logger.Printf("state: wake words %v", active)
+	}
 	if st.WakeCutoff != nil {
 		if c := *st.WakeCutoff; c >= wakeCutoffMin && c <= wakeCutoffMax {
-			mic.SetCutoff(c)
+			dets.SetCutoff(c)
 			logger.Printf("state: wake word cutoff %.2f", c)
 		} else {
 			logger.Printf("state: saved wake word cutoff %v is outside %v..%v, ignored", c, wakeCutoffMin, wakeCutoffMax)

@@ -1,19 +1,21 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"time"
 )
 
 const wakeDrainTimeout = 10 * time.Second
 
-// serveWake accepts the connections that the wake word detector opens after
-// it has heard the wake word. A connection only signals the wake-up: the
-// audio for Home Assistant comes from the microphone hub, so a conversation
-// is not limited to the few seconds the detector forwards.
+// serveWake accepts the connections that a wake word detector opens when it
+// has heard its wake word. A connection only signals the wake-up and names
+// the wake word: the audio for Home Assistant comes from the microphone hub,
+// so a conversation is not limited to a few seconds.
 func (s *satellite) serveWake(ln net.Listener) error {
 	for {
 		conn, err := ln.Accept()
@@ -23,29 +25,35 @@ func (s *satellite) serveWake(ln net.Listener) error {
 			}
 			return fmt.Errorf("accept wake connection: %w", err)
 		}
-		s.log.Printf("wake: %s detected", s.wakeWord)
-		go discardUntilClosed(conn)
-		s.startVoiceSession()
+		go s.handleWake(conn)
 	}
+}
+
+func (s *satellite) handleWake(conn net.Conn) {
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(wakeDrainTimeout)); err != nil {
+		s.log.Printf("wake: set deadline: %v", err)
+		return
+	}
+	r := bufio.NewReader(conn)
+	id, err := r.ReadString('\n')
+	if err != nil {
+		s.log.Printf("wake: detector did not name its wake word: %v", err)
+	}
+	id = strings.TrimSpace(id)
+	phrase := s.detectors.Phrase(id)
+	s.log.Printf("wake: %s detected (%s)", phrase, id)
+	s.startVoiceSession(phrase)
+	_, _ = io.Copy(io.Discard, r) // let the detector close the connection
 }
 
 // startVoiceSession streams the microphone to Home Assistant in the
 // background, as after a wake word or a press of the action button.
-func (s *satellite) startVoiceSession() {
+func (s *satellite) startVoiceSession(phrase string) {
 	sub := s.mic.subscribe()
 	go func() {
-		if err := s.runVoice(sub); err != nil {
+		if err := s.runVoice(sub, phrase); err != nil {
 			s.log.Printf("voice: %v", err)
 		}
 	}()
-}
-
-// discardUntilClosed reads and drops what the detector sends, so that it
-// never fails on a closed connection, and closes the connection afterwards.
-func discardUntilClosed(conn net.Conn) {
-	defer conn.Close()
-	if err := conn.SetReadDeadline(time.Now().Add(wakeDrainTimeout)); err != nil {
-		return
-	}
-	_, _ = io.Copy(io.Discard, conn)
 }

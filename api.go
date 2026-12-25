@@ -51,12 +51,17 @@ const (
 	msgVoiceResponse       = 91
 	msgVoiceEvent          = 92
 	msgVoiceAudio          = 106
+	msgAnnounceRequest     = 119
+	msgVoiceConfigRequest  = 121
+	msgVoiceConfigResponse = 122
+	msgVoiceSetConfig      = 123
 )
 
 // Voice assistant feature flags announced in DeviceInfoResponse.
 const (
 	featureVoiceAssistant = 1 << 0
 	featureAPIAudio       = 1 << 2
+	featureAnnounce       = 1 << 4
 )
 
 // Flag in SubscribeVoiceAssistantRequest: the server wants audio over the API.
@@ -80,13 +85,13 @@ type deviceConfig struct {
 // satellite is the ESPHome-API server side of the voice satellite. At most one
 // client (Home Assistant) is subscribed to the voice assistant at a time.
 type satellite struct {
-	cfg      deviceConfig
-	plat     platform
-	mic      *micHub
-	store    *stateStore
-	entities []entity
-	log      *log.Logger
-	wakeWord string
+	cfg       deviceConfig
+	plat      platform
+	mic       *micHub
+	detectors *detectors
+	store     *stateStore
+	entities  []entity
+	log       *log.Logger
 
 	mu       sync.Mutex
 	active   *clientConn              // subscribed client, nil when none
@@ -94,8 +99,8 @@ type satellite struct {
 	watching map[*clientConn]struct{} // clients that subscribed to entity states
 }
 
-func newSatellite(cfg deviceConfig, plat platform, mic *micHub, store *stateStore, wakeWord string, logger *log.Logger) *satellite {
-	s := &satellite{cfg: cfg, plat: plat, mic: mic, store: store, wakeWord: wakeWord, log: logger, watching: map[*clientConn]struct{}{}}
+func newSatellite(cfg deviceConfig, plat platform, mic *micHub, dets *detectors, store *stateStore, logger *log.Logger) *satellite {
+	s := &satellite{cfg: cfg, plat: plat, mic: mic, detectors: dets, store: store, log: logger, watching: map[*clientConn]struct{}{}}
 	s.entities = s.buildEntities()
 	return s
 }
@@ -221,6 +226,12 @@ func (c *clientConn) dispatch(typ int, payload []byte) (done bool, err error) {
 		return false, nil // nothing to report
 	case msgSubscribeVoice:
 		return false, c.subscribeVoice(payload)
+	case msgVoiceConfigRequest:
+		return false, c.sendVoiceConfig()
+	case msgVoiceSetConfig:
+		return false, c.setVoiceConfig(payload)
+	case msgAnnounceRequest:
+		return false, c.announce(payload)
 	case msgGetTimeResponse:
 		return false, c.setClockFrom(payload)
 	case msgVoiceResponse:
@@ -243,7 +254,7 @@ func (c *clientConn) deviceInfo() *pbWriter {
 	w.str(6, cfg.model)
 	w.str(12, "Amazon")
 	w.str(13, cfg.friendlyName)
-	w.uvarint(17, featureVoiceAssistant|featureAPIAudio)
+	w.uvarint(17, featureVoiceAssistant|featureAPIAudio|featureAnnounce)
 	return &w
 }
 

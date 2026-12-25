@@ -14,34 +14,33 @@ import (
 )
 
 const (
-	version        = "0.2.0"
-	sensorInterval = 30 * time.Second
-	deviceInterval = time.Second
+	version            = "0.3.0"
+	maxActiveWakeWords = 2 // the two wake word selects of Home Assistant
+	sensorInterval     = 30 * time.Second
+	deviceInterval     = time.Second
 )
 
 func main() {
 	apiAddr := flag.String("api", ":6053", "address of the ESPHome API server")
-	wakeAddr := flag.String("wake", "127.0.0.1:1338", "address on which porcupine_send_shm delivers wake-ups")
+	wakeAddr := flag.String("wake", "127.0.0.1:1338", "address on which the wake word detectors report wake-ups")
 	name := flag.String("name", "echo-satellite", "device name announced to Home Assistant")
 	friendly := flag.String("friendly-name", "Echo Satellite", "friendly name shown in Home Assistant")
-	wakeWord := flag.String("wake-word", "jarvis", "wake word phrase reported to Home Assistant")
 	iface := flag.String("iface", "wlan0", "network interface whose MAC address identifies the device")
 	pulse := flag.String("pulse", "unix:/var/run/pulse/native", "PulseAudio server for playback")
 	player := flag.String("player", "mpg123", "program that plays a URL")
 	mpdPassword := flag.String("mpd-password", "", "MPD password, used to pause music while answering")
 	micPath := flag.String("mic", "/tmp/spy", "FIFO with 16 kHz mono s16 microphone audio")
-	detector := flag.String("detector", "", "wake word detector program; it gets the -detector-arg values followed by host and port of the wake listener")
-	var detectorArgs stringList
-	flag.Var(&detectorArgs, "detector-arg", "argument for the detector program (repeatable)")
+	detector := flag.String("detector", "", "wake word detector program, started as: program model cutoff host port id")
+	modelDir := flag.String("wake-word-dir", "", "directory with the wake word models (NAME.tflite and NAME.json)")
+	defaultWakeWords := flag.String("default-wake-words", "", "comma separated ids of the wake words that are active until Home Assistant chooses others")
 	buttonDevice := flag.String("button-device", "/dev/input/event0", "input device of the action button; empty disables it")
 	statePath := flag.String("state", "", "file that keeps microphone mute, wake word cutoff and volume across restarts")
-	wakeCutoff := flag.Float64("wake-cutoff", 0.97, "initial detection threshold; passed to the detector after the -detector-arg values")
 	flag.Parse()
 	if *statePath == "" {
 		log.Fatal("flag -state is required: name the file that keeps the settings across restarts")
 	}
-	if *detector == "" {
-		log.Fatal("flag -detector is required: name the wake word detector program")
+	if *detector == "" || *modelDir == "" || *defaultWakeWords == "" {
+		log.Fatal("flags -detector, -wake-word-dir and -default-wake-words are required")
 	}
 
 	logger := log.New(os.Stderr, "echosat ", log.LstdFlags)
@@ -65,9 +64,18 @@ func main() {
 	if err := plat.NormalizeSink(); err != nil {
 		logger.Printf("sink volume not normalized, the device volume is attenuated twice: %v", err)
 	}
-	mic := newMicHub(logger, *wakeCutoff)
-	restoreState(saved, plat, mic, logger)
-	sat := newSatellite(cfg, plat, mic, newStateStore(*statePath, saved), *wakeWord, logger)
+	host, port, err := net.SplitHostPort(*wakeAddr)
+	if err != nil {
+		logger.Fatalf("wake address %q: %v", *wakeAddr, err)
+	}
+	models, err := loadWakeWordModels(*modelDir)
+	if err != nil {
+		logger.Fatalf("wake word models: %v", err)
+	}
+	mic := newMicHub(logger)
+	dets := newDetectors(logger, mic, models, maxActiveWakeWords, execRunner{binary: *detector, host: host, port: port}.run)
+	restoreState(saved, plat, mic, dets, strings.Split(*defaultWakeWords, ","), logger)
+	sat := newSatellite(cfg, plat, mic, dets, newStateStore(*statePath, saved), logger)
 
 	apiLn, err := net.Listen("tcp", *apiAddr)
 	if err != nil {
@@ -77,20 +85,12 @@ func main() {
 	if err != nil {
 		logger.Fatalf("listen wake: %v", err)
 	}
-	logger.Printf("api on %s, wake-ups on %s, wake word %q, device %s (%s)", *apiAddr, *wakeAddr, *wakeWord, cfg.name, cfg.macAddress)
+	logger.Printf("api on %s, wake-ups on %s, device %s (%s), %d wake word models", *apiAddr, *wakeAddr, cfg.name, cfg.macAddress, len(models))
 
-	host, port, err := net.SplitHostPort(*wakeAddr)
-	if err != nil {
-		logger.Fatalf("wake address %q: %v", *wakeAddr, err)
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go mic.serveMic(ctx, *micPath)
-	go mic.superviseDetector(ctx, detectorConfig{
-		binary: *detector,
-		prefix: detectorArgs,
-		suffix: []string{host, port},
-	})
+	dets.Start(ctx)
 
 	errc := make(chan error, 2)
 	go func() { errc <- sat.serve(apiLn) }()
@@ -116,16 +116,6 @@ func main() {
 	case <-ctx.Done():
 		logger.Printf("shutting down")
 	}
-}
-
-// stringList is a repeatable string flag.
-type stringList []string
-
-func (l *stringList) String() string { return strings.Join(*l, " ") }
-
-func (l *stringList) Set(v string) error {
-	*l = append(*l, v)
-	return nil
 }
 
 func macAddress(iface string) (string, error) {

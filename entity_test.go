@@ -161,9 +161,9 @@ func TestInvalidCommandsAreIgnored(t *testing.T) {
 	ha.send(msgPingRequest, nil)
 	ha.expect(msgPingResponse) // all commands were processed before this
 	leds, _, _, _ := plat.snapshot()
-	if len(leds) != 0 || len(plat.volumeSet) != 0 || sat.mic.Cutoff() != 0.97 || sat.mic.Muted() {
+	if len(leds) != 0 || len(plat.volumeSet) != 0 || sat.detectors.Cutoff() != 0.97 || sat.mic.Muted() {
 		t.Errorf("an invalid command had an effect: leds=%v volume=%v cutoff=%v muted=%v",
-			leds, plat.volumeSet, sat.mic.Cutoff(), sat.mic.Muted())
+			leds, plat.volumeSet, sat.detectors.Cutoff(), sat.mic.Muted())
 	}
 }
 
@@ -208,7 +208,7 @@ func TestWakeCutoffNumber(t *testing.T) {
 
 	ha.send(msgNumberCommand, numberCommand(wakeCutoffEntityKey, 0.95))
 	nextState(t, ha, msgNumberState)
-	if got := sat.mic.Cutoff(); math.Abs(got-0.95) > 1e-9 {
+	if got := sat.detectors.Cutoff(); math.Abs(got-0.95) > 1e-9 {
 		t.Errorf("cutoff = %v, want 0.95", got)
 	}
 }

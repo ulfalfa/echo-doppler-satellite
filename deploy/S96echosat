@@ -1,7 +1,7 @@
 #!/bin/sh
 #
 # Voice satellite for Home Assistant: microphone FIFO -> echosat (ESPHome API),
-# which runs the microWakeWord detector (hey_jarvis) as a child process.
+# which runs one microWakeWord detector per active wake word as child processes.
 #
 
 LOG=/tmp/echosat.log
@@ -25,7 +25,7 @@ start() {
 		|| { echo "FAIL"; return 1; }
 	start-stop-daemon --start --quiet --background --make-pidfile \
 		--pidfile /var/run/echosat.pid \
-		--startas /bin/sh -- -c "exec /usr/local/bin/echosat -mpd-password '$MPD_PASSWORD' -wake-word 'hey jarvis' -detector /usr/local/bin/mww-detect -detector-arg /usr/local/share/mww/hey_jarvis.tflite -wake-cutoff 0.97 -state /var/lib/echosat/state.json >> $LOG 2>&1" \
+		--startas /bin/sh -- -c "exec /usr/local/bin/echosat -mpd-password '$MPD_PASSWORD' -detector /usr/local/bin/mww-detect -wake-word-dir /usr/local/share/mww -default-wake-words hey_jarvis -state /var/lib/echosat/state.json >> $LOG 2>&1" \
 		&& echo "OK" || echo "FAIL"
 }
 

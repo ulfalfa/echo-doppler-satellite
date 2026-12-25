@@ -96,5 +96,5 @@ func (s *satellite) actionButton(kind string) {
 		s.log.Printf("action button: microphone is muted, no voice session started")
 		return
 	}
-	s.startVoiceSession()
+	s.startVoiceSession("")
 }
