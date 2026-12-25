@@ -317,6 +317,7 @@ func (s *satellite) runVoice(audio io.ReadCloser, phrase, conversationID string)
 	if err != nil {
 		return "", err
 	}
+	s.chimes.play(chimeWake)
 	defer c.endSession(sess)
 	defer s.setLED(ledOff)
 
@@ -406,9 +407,13 @@ func (s *satellite) handleEvent(ctx context.Context, c *clientConn, active *acti
 		stopAudio()
 	case evSTTEnd:
 		s.log.Printf("voice: heard %q", ev.data["text"])
+		s.texts.setHeard(ev.data["text"])
+		s.publishKey(lastHeardEntityKey)
 		s.setLED(ledThinking)
 	case evIntentEnd:
 		s.log.Printf("voice: answer %q", ev.data["speech"])
+		s.texts.setAnswer(ev.data["speech"])
+		s.publishKey(lastAnswerEntityKey)
 		if ev.data["continue_conversation"] == "1" {
 			active.followUp = ev.data["conversation_id"]
 		}

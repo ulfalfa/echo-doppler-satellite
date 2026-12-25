@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"math"
 	"sync"
 	"time"
 )
@@ -285,45 +284,12 @@ func (t *timerSet) playAlarm(ctx context.Context) {
 	}
 }
 
-// alarmPCM is one round of the alarm: four short beeps and a pause, as
-// stereo 16-bit samples.
+// alarmPCM is one round of the alarm: four short beeps and a pause.
 func alarmPCM(rate int) []byte {
-	const (
-		freq    = 1175.0 // D6
-		beepMS  = 130
-		gapMS   = 90
-		pauseMS = 1000
-		beeps   = 4
-		peak    = 0.45
-		fadeMS  = 8
-	)
-	ms := func(n int) int { return rate * n / 1000 }
-	total := beeps*(ms(beepMS)+ms(gapMS)) + ms(pauseMS)
-	out := make([]byte, 0, total*4)
-	put := func(v float64) {
-		s := int16(v * math.MaxInt16)
-		for range 2 { // both channels
-			out = append(out, byte(s), byte(uint16(s)>>8))
-		}
+	var steps []toneStep
+	for range 4 {
+		steps = append(steps, toneStep{freq: 1175, ms: 130}, toneStep{ms: 90}) // D6
 	}
-	for range beeps {
-		n := ms(beepMS)
-		fade := ms(fadeMS)
-		for i := range n {
-			env := 1.0
-			if i < fade {
-				env = float64(i) / float64(fade)
-			} else if n-i < fade {
-				env = float64(n-i) / float64(fade)
-			}
-			put(peak * env * math.Sin(2*math.Pi*freq*float64(i)/float64(rate)))
-		}
-		for range ms(gapMS) {
-			put(0)
-		}
-	}
-	for range ms(pauseMS) {
-		put(0)
-	}
-	return out
+	steps = append(steps, toneStep{ms: 1000})
+	return renderTones(rate, 0.45, steps)
 }

@@ -13,7 +13,10 @@ const (
 	categoryDiagnostic = 2
 )
 
-const sensorStateMeasurement = 1
+const (
+	sensorStateMeasurement     = 1
+	sensorStateTotalIncreasing = 2
+)
 
 // entity is something Home Assistant can show or control. Every kind
 // (select, switch, number, sensor, button) answers the same four questions,
@@ -114,6 +117,7 @@ type sensorEntity struct {
 	entityMeta
 	unit        string
 	deviceClass string
+	stateClass  uint64 // sensorStateMeasurement or sensorStateTotalIncreasing
 	get         func() (float32, error)
 }
 
@@ -122,7 +126,7 @@ func (e sensorEntity) listMessage() (int, *pbWriter, error) {
 	e.writeHeader(&w)
 	w.str(6, e.unit)
 	w.str(9, e.deviceClass)
-	w.uvarint(10, sensorStateMeasurement)
+	w.uvarint(10, e.stateClass)
 	w.uvarint(13, e.category)
 	return msgListEntitiesSensor, &w, nil
 }
@@ -141,6 +145,34 @@ func (e sensorEntity) stateMessage() (int, *pbWriter, error) {
 func (e sensorEntity) commandType() int { return 0 }
 
 func (e sensorEntity) command(pbMessage) error { return fmt.Errorf("sensor cannot be controlled") }
+
+// textSensorEntity shows a piece of text. It is disabled in Home Assistant
+// until the user switches it on, because the text can be private.
+type textSensorEntity struct {
+	entityMeta
+	get func() string
+}
+
+func (e textSensorEntity) listMessage() (int, *pbWriter, error) {
+	var w pbWriter
+	e.writeHeader(&w)
+	w.boolean(6, true) // disabled_by_default
+	w.uvarint(7, e.category)
+	return msgListEntitiesTextSensor, &w, nil
+}
+
+func (e textSensorEntity) stateMessage() (int, *pbWriter, error) {
+	var w pbWriter
+	w.fixed32(1, e.key)
+	w.str(2, e.get())
+	return msgTextSensorState, &w, nil
+}
+
+func (e textSensorEntity) commandType() int { return 0 }
+
+func (e textSensorEntity) command(pbMessage) error {
+	return fmt.Errorf("text sensor cannot be controlled")
+}
 
 type buttonEntity struct {
 	entityMeta

@@ -45,6 +45,10 @@ func (p *fakePlatform) PlayURL(ctx context.Context, url string) error {
 	return err
 }
 
+func (p *fakePlatform) Stats() (systemStats, error) {
+	return systemStats{Load1: 0.5, FreeMB: 120, UptimeSec: 3600, TempC: 48}, nil
+}
+
 func (p *fakePlatform) playedURLs() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()

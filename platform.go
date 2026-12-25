@@ -35,6 +35,8 @@ type platform interface {
 	RestartDevice() error
 	// SetClock sets the system clock; the Echo has no battery-backed clock.
 	SetClock(t time.Time) error
+	// Stats reads the load, memory, uptime and temperature of the device.
+	Stats() (systemStats, error)
 }
 
 // echoPlatform drives the Echo's own tools.
@@ -66,6 +68,99 @@ func (p echoPlatform) PlayURL(ctx context.Context, url string) error {
 		return fmt.Errorf("play %s with %s: %v: %s", path, p.player, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// systemStats is the health of the device.
+type systemStats struct {
+	Load1     float32 // processes that wanted a CPU, on average over the last minute
+	FreeMB    float32 // memory that programs can use: free plus caches
+	UptimeSec float32
+	TempC     float32 // of the SoC
+}
+
+const socTemperaturePath = "/sys/devices/platform/omap34xx_temp/temp1_input"
+
+func (p echoPlatform) Stats() (systemStats, error) {
+	var st systemStats
+	read := func(path string, parse func(string) (float32, error), into *float32) error {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", path, err)
+		}
+		v, err := parse(string(data))
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", path, err)
+		}
+		*into = v
+		return nil
+	}
+	for _, r := range []struct {
+		path  string
+		parse func(string) (float32, error)
+		into  *float32
+	}{
+		{"/proc/loadavg", parseLoadAvg, &st.Load1},
+		{"/proc/meminfo", parseFreeMB, &st.FreeMB},
+		{"/proc/uptime", parseUptime, &st.UptimeSec},
+		{socTemperaturePath, parseTemperature, &st.TempC},
+	} {
+		if err := read(r.path, r.parse, r.into); err != nil {
+			return systemStats{}, err
+		}
+	}
+	return st, nil
+}
+
+// parseLoadAvg reads the one-minute load from /proc/loadavg.
+func parseLoadAvg(proc string) (float32, error) {
+	return firstNumber(proc, 0)
+}
+
+// parseUptime reads the seconds since boot from /proc/uptime.
+func parseUptime(proc string) (float32, error) {
+	return firstNumber(proc, 0)
+}
+
+// parseTemperature reads degrees Celsius: the OMAP3 sensor reports whole degrees.
+func parseTemperature(sys string) (float32, error) {
+	return firstNumber(sys, 0)
+}
+
+func firstNumber(text string, field int) (float32, error) {
+	f := strings.Fields(text)
+	if field >= len(f) {
+		return 0, fmt.Errorf("no number in %q", strings.TrimSpace(text))
+	}
+	v, err := strconv.ParseFloat(f[field], 32)
+	if err != nil {
+		return 0, fmt.Errorf("%q is not a number", f[field])
+	}
+	return float32(v), nil
+}
+
+// parseFreeMB adds MemFree, Buffers and Cached of /proc/meminfo, in megabytes.
+func parseFreeMB(proc string) (float32, error) {
+	var kb float64
+	found := 0
+	for _, line := range strings.Split(proc, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		switch f[0] {
+		case "MemFree:", "Buffers:", "Cached:":
+			v, err := strconv.ParseFloat(f[1], 64)
+			if err != nil {
+				return 0, fmt.Errorf("%s %q is not a number", f[0], f[1])
+			}
+			kb += v
+			found++
+		}
+	}
+	if found != 3 {
+		return 0, fmt.Errorf("meminfo lacks MemFree, Buffers or Cached")
+	}
+	return float32(kb / 1024), nil
 }
 
 func (p echoPlatform) SetClock(t time.Time) error {

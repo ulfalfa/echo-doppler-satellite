@@ -44,6 +44,8 @@ func (s *satellite) handleWake(conn net.Conn) {
 	id = strings.TrimSpace(id)
 	phrase := s.detectors.Phrase(id)
 	s.log.Printf("wake: %s detected (%s)", phrase, id)
+	s.wakeCount.Add(1)
+	s.publishKey(wakeCountEntityKey)
 	s.startVoiceSession(phrase)
 	_, _ = io.Copy(io.Discard, r) // let the detector close the connection
 }

@@ -19,11 +19,23 @@ const (
 	restartDeviceEntityKey  uint32 = 0x4c454407
 	actionButtonEntityKey   uint32 = 0x4c454408
 	lightEntityKey          uint32 = 0x4c454409
+	loadEntityKey           uint32 = 0x4c45440a
+	freeMemoryEntityKey     uint32 = 0x4c45440b
+	uptimeEntityKey         uint32 = 0x4c45440c
+	temperatureEntityKey    uint32 = 0x4c45440d
+	micPeakEntityKey        uint32 = 0x4c45440e
+	wakeCountEntityKey      uint32 = 0x4c45440f
+	lastHeardEntityKey      uint32 = 0x4c454410
+	lastAnswerEntityKey     uint32 = 0x4c454411
+	micGainEntityKey        uint32 = 0x4c454412
+	chimesEntityKey         uint32 = 0x4c454413
 )
 
 const (
 	wakeCutoffMin = 0.90
 	wakeCutoffMax = 0.99
+	micGainMin    = 1.0
+	micGainMax    = 8.0
 )
 
 // buildEntities lists what the satellite offers to Home Assistant.
@@ -39,6 +51,7 @@ func (s *satellite) buildEntities() []entity {
 			entityMeta: entityMeta{key: micMuteEntityKey, objectID: "mic_mute", name: "Mic Mute", icon: "mdi:microphone-off"},
 			get:        s.mic.Muted,
 			set: func(mute bool) error {
+				s.chimes.play(muteChime(mute))
 				s.remember(func(st *persistedState) { st.MicMuted = mute })
 				s.log.Printf("microphone muted: %v", mute)
 				return s.setMicMute(mute)
@@ -64,6 +77,7 @@ func (s *satellite) buildEntities() []entity {
 			entityMeta:  entityMeta{key: wifiSignalEntityKey, objectID: "wifi_signal", name: "Wi-Fi Signal", icon: "mdi:wifi", category: categoryDiagnostic},
 			unit:        "dBm",
 			deviceClass: "signal_strength",
+			stateClass:  sensorStateMeasurement,
 			get: func() (float32, error) {
 				v, err := s.plat.WifiSignal()
 				return float32(v), err
@@ -81,6 +95,50 @@ func (s *satellite) buildEntities() []entity {
 				return nil
 			},
 		},
+		numberEntity{
+			entityMeta: entityMeta{key: micGainEntityKey, objectID: "mic_gain", name: "Mic Gain", icon: "mdi:microphone-plus", category: categoryConfig},
+			min:        micGainMin, max: micGainMax, step: 0.1, unit: "x",
+			get: func() (float32, error) { return float32(s.mic.Gain()), nil },
+			set: func(v float32) error {
+				gain := math.Round(float64(v)*10) / 10
+				s.mic.SetGain(gain)
+				s.remember(func(st *persistedState) { st.MicGain = &gain })
+				s.log.Printf("microphone gain: %.1f", gain)
+				return nil
+			},
+		},
+		switchEntity{
+			entityMeta: entityMeta{key: chimesEntityKey, objectID: "chimes", name: "Chimes", icon: "mdi:bell-ring", category: categoryConfig},
+			get:        s.chimes.enabled.Load,
+			set: func(on bool) error {
+				s.chimes.enabled.Store(on)
+				s.remember(func(st *persistedState) { st.Chimes = &on })
+				return nil
+			},
+		},
+		s.statSensor(loadEntityKey, "load", "System Load", "mdi:cpu-32-bit", "", "", func(st systemStats) float32 { return st.Load1 }),
+		s.statSensor(freeMemoryEntityKey, "free_memory", "Free Memory", "mdi:memory", "MB", "", func(st systemStats) float32 { return st.FreeMB }),
+		s.statSensor(uptimeEntityKey, "uptime", "Uptime", "mdi:timer-outline", "s", "duration", func(st systemStats) float32 { return st.UptimeSec }),
+		s.statSensor(temperatureEntityKey, "temperature", "Temperature", "mdi:thermometer", "°C", "temperature", func(st systemStats) float32 { return st.TempC }),
+		sensorEntity{
+			entityMeta: entityMeta{key: micPeakEntityKey, objectID: "mic_peak", name: "Mic Peak", icon: "mdi:microphone", category: categoryDiagnostic},
+			unit:       "dB",
+			stateClass: sensorStateMeasurement,
+			get:        func() (float32, error) { return float32(s.mic.PeakDB()), nil },
+		},
+		sensorEntity{
+			entityMeta: entityMeta{key: wakeCountEntityKey, objectID: "wake_ups", name: "Wake-ups", icon: "mdi:counter", category: categoryDiagnostic},
+			stateClass: sensorStateTotalIncreasing,
+			get:        func() (float32, error) { return float32(s.wakeCount.Load()), nil },
+		},
+		textSensorEntity{
+			entityMeta: entityMeta{key: lastHeardEntityKey, objectID: "last_heard", name: "Last Heard", icon: "mdi:ear-hearing", category: categoryDiagnostic},
+			get:        s.texts.heardText,
+		},
+		textSensorEntity{
+			entityMeta: entityMeta{key: lastAnswerEntityKey, objectID: "last_answer", name: "Last Answer", icon: "mdi:message-text", category: categoryDiagnostic},
+			get:        s.texts.answerText,
+		},
 		buttonEntity{
 			entityMeta:  entityMeta{key: restartServiceEntityKey, objectID: "restart_echosat", name: "Restart Echosat", icon: "mdi:restart", category: categoryDiagnostic},
 			deviceClass: "restart",
@@ -95,6 +153,20 @@ func (s *satellite) buildEntities() []entity {
 			entityMeta:  entityMeta{key: actionButtonEntityKey, objectID: "action_button", name: "Action Button", icon: "mdi:gesture-tap-button"},
 			deviceClass: "button",
 			eventTypes:  []string{eventPress, eventLongPress},
+		},
+	}
+}
+
+// statSensor is a diagnostic sensor for one value of the device's health.
+func (s *satellite) statSensor(key uint32, objectID, name, icon, unit, deviceClass string, pick func(systemStats) float32) sensorEntity {
+	return sensorEntity{
+		entityMeta:  entityMeta{key: key, objectID: objectID, name: name, icon: icon, category: categoryDiagnostic},
+		unit:        unit,
+		deviceClass: deviceClass,
+		stateClass:  sensorStateMeasurement,
+		get: func() (float32, error) {
+			st, err := s.plat.Stats()
+			return pick(st), err
 		},
 	}
 }
@@ -188,12 +260,27 @@ func (s *satellite) muteButtonChanged(muted, pressed bool) {
 		s.log.Printf("mute button: microphone not muted in the DSP: %v", err)
 	}
 	if pressed {
+		s.chimes.play(muteChime(muted))
 		s.remember(func(st *persistedState) { st.MicMuted = muted })
 		s.log.Printf("mute button: microphone muted: %v", muted)
 	} else {
 		s.log.Printf("mute button is active at startup: microphone muted")
 	}
 	if e := s.entityByKey(micMuteEntityKey); e != nil {
+		s.publish(e)
+	}
+}
+
+func muteChime(muted bool) chimeKind {
+	if muted {
+		return chimeMute
+	}
+	return chimeUnmute
+}
+
+// publishKey reports the state of the entity with the given key.
+func (s *satellite) publishKey(key uint32) {
+	if e := s.entityByKey(key); e != nil {
 		s.publish(e)
 	}
 }

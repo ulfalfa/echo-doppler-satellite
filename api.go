@@ -8,53 +8,56 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // ESPHome native API message types, from aioesphomeapi's api.proto.
 const (
-	msgHelloRequest        = 1
-	msgHelloResponse       = 2
-	msgAuthRequest         = 3
-	msgAuthResponse        = 4
-	msgDisconnectRequest   = 5
-	msgDisconnectResponse  = 6
-	msgPingRequest         = 7
-	msgPingResponse        = 8
-	msgDeviceInfoRequest   = 9
-	msgDeviceInfoResponse  = 10
-	msgListEntitiesRequest = 11
-	msgListEntitiesLight   = 15
-	msgListEntitiesSensor  = 16
-	msgListEntitiesSwitch  = 17
-	msgListEntitiesDone    = 19
-	msgLightState          = 24
-	msgSensorState         = 25
-	msgSwitchState         = 26
-	msgLightCommand        = 32
-	msgSwitchCommand       = 33
-	msgListEntitiesNumber  = 49
-	msgNumberState         = 50
-	msgNumberCommand       = 51
-	msgListEntitiesButton  = 61
-	msgButtonCommand       = 62
-	msgListEntitiesEvent   = 107
-	msgEvent               = 108
-	msgSubscribeStates     = 20
-	msgSubscribeLogs       = 28
-	msgSubscribeServices   = 34
-	msgSubscribeHAStates   = 38
-	msgGetTimeRequest      = 36
-	msgGetTimeResponse     = 37
-	msgSubscribeVoice      = 89
-	msgVoiceRequest        = 90
-	msgVoiceResponse       = 91
-	msgVoiceEvent          = 92
-	msgVoiceAudio          = 106
-	msgAnnounceRequest     = 119
-	msgVoiceConfigRequest  = 121
-	msgVoiceConfigResponse = 122
-	msgVoiceSetConfig      = 123
+	msgHelloRequest           = 1
+	msgHelloResponse          = 2
+	msgAuthRequest            = 3
+	msgAuthResponse           = 4
+	msgDisconnectRequest      = 5
+	msgDisconnectResponse     = 6
+	msgPingRequest            = 7
+	msgPingResponse           = 8
+	msgDeviceInfoRequest      = 9
+	msgDeviceInfoResponse     = 10
+	msgListEntitiesRequest    = 11
+	msgListEntitiesLight      = 15
+	msgListEntitiesSensor     = 16
+	msgListEntitiesTextSensor = 18
+	msgListEntitiesSwitch     = 17
+	msgListEntitiesDone       = 19
+	msgLightState             = 24
+	msgSensorState            = 25
+	msgTextSensorState        = 27
+	msgSwitchState            = 26
+	msgLightCommand           = 32
+	msgSwitchCommand          = 33
+	msgListEntitiesNumber     = 49
+	msgNumberState            = 50
+	msgNumberCommand          = 51
+	msgListEntitiesButton     = 61
+	msgButtonCommand          = 62
+	msgListEntitiesEvent      = 107
+	msgEvent                  = 108
+	msgSubscribeStates        = 20
+	msgSubscribeLogs          = 28
+	msgSubscribeServices      = 34
+	msgSubscribeHAStates      = 38
+	msgGetTimeRequest         = 36
+	msgGetTimeResponse        = 37
+	msgSubscribeVoice         = 89
+	msgVoiceRequest           = 90
+	msgVoiceResponse          = 91
+	msgVoiceEvent             = 92
+	msgVoiceAudio             = 106
+	msgAnnounceRequest        = 119
+	msgVoiceConfigRequest     = 121
+	msgVoiceConfigResponse    = 122
+	msgVoiceSetConfig         = 123
 )
 
 // Voice assistant feature flags announced in DeviceInfoResponse.
@@ -96,6 +99,10 @@ type satellite struct {
 	session   *ringClaim // what a voice session shows on the ring
 	notice    *ringClaim // a short answer to something the user did
 	timers    *timerSet
+	chimes    *chimePlayer
+
+	wakeCount atomic.Uint32 // wake-ups that detectors reported since the start
+	texts     lastTexts
 
 	// onVolume and musicLevel connect the satellite to a music player, if any.
 	onVolume   func(volume int)
@@ -117,6 +124,7 @@ func newSatellite(cfg deviceConfig, plat platform, mic *micHub, dets *detectors,
 	s.notice = ring.Claim(ringNotice)
 	s.timers = newTimerSet(ring.Claim(ringTimer), logger, time.Now)
 	s.timers.duck = s.setMusicLevel
+	s.chimes = newChimePlayer(logger)
 	s.entities = s.buildEntities()
 	return s
 }

@@ -19,6 +19,8 @@ type persistedState struct {
 	Light           *lightState `json:"light,omitempty"`
 	WakeCutoff      *float64    `json:"wake_cutoff,omitempty"`
 	Volume          *int        `json:"volume,omitempty"`
+	MicGain         *float64    `json:"mic_gain,omitempty"`
+	Chimes          *bool       `json:"chimes,omitempty"`
 }
 
 // loadState reads the state file; a missing file is an empty state.
@@ -127,6 +129,14 @@ func restoreState(st persistedState, plat platform, mic *micHub, dets *detectors
 			logger.Printf("state: wake word cutoff %.2f", c)
 		} else {
 			logger.Printf("state: saved wake word cutoff %v is outside %v..%v, ignored", c, wakeCutoffMin, wakeCutoffMax)
+		}
+	}
+	if st.MicGain != nil {
+		if g := *st.MicGain; g >= micGainMin && g <= micGainMax {
+			mic.SetGain(g)
+			logger.Printf("state: microphone gain %.1f", g)
+		} else {
+			logger.Printf("state: saved microphone gain %v is outside %v..%v, ignored", g, micGainMin, micGainMax)
 		}
 	}
 	if st.Volume != nil {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -23,14 +24,55 @@ const (
 // time, and voice sessions.
 type micHub struct {
 	log       *log.Logger
-	softMuted atomic.Bool // set from Home Assistant or by a button press
+	softMuted atomic.Bool  // set from Home Assistant or by a button press
+	gainMilli atomic.Int32 // volume of the audio for all subscribers, in thousandths: 1000 leaves it as it is
+	peak      atomic.Int32 // loudest sample since PeakDB was last read, after the gain
 
 	mu   sync.Mutex
 	subs map[*micSub]struct{}
 }
 
 func newMicHub(logger *log.Logger) *micHub {
-	return &micHub{log: logger, subs: map[*micSub]struct{}{}}
+	h := &micHub{log: logger, subs: map[*micSub]struct{}{}}
+	h.gainMilli.Store(1000)
+	return h
+}
+
+// SetGain makes the microphone audio louder (or quieter) for every
+// subscriber: the detectors and Home Assistant hear the same.
+func (h *micHub) SetGain(factor float64) { h.gainMilli.Store(int32(math.Round(factor * 1000))) }
+
+func (h *micHub) Gain() float64 { return float64(h.gainMilli.Load()) / 1000 }
+
+// PeakDB is the loudest sample since the last call in dB below full scale,
+// or micSilenceDB when there was none, as when the microphone is muted.
+func (h *micHub) PeakDB() float64 {
+	peak := h.peak.Swap(0)
+	if peak == 0 {
+		return micSilenceDB
+	}
+	return max(micSilenceDB, 20*math.Log10(float64(peak)/32768))
+}
+
+const micSilenceDB = -96.0
+
+// amplify applies the gain to 16-bit little-endian samples in place, with
+// clipping instead of wrap-around, and records the loudest sample.
+func (h *micHub) amplify(chunk []byte) {
+	gain := int64(h.gainMilli.Load())
+	var peak int32
+	for i := 0; i+1 < len(chunk); i += 2 {
+		v := int64(int16(uint16(chunk[i]) | uint16(chunk[i+1])<<8))
+		if gain != 1000 {
+			v = max(math.MinInt16, min(math.MaxInt16, v*gain/1000))
+			chunk[i], chunk[i+1] = byte(v), byte(uint16(v)>>8)
+		}
+		if a := int32(max(v, -v)); a > peak {
+			peak = a
+		}
+	}
+	for old := h.peak.Load(); peak > old && !h.peak.CompareAndSwap(old, peak); old = h.peak.Load() {
+	}
 }
 
 // SetMuted stops all microphone audio: neither the detector nor a running
@@ -87,6 +129,7 @@ func (h *micHub) dispatch(chunk []byte) {
 	if h.Muted() {
 		return
 	}
+	h.amplify(chunk)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for s := range h.subs {

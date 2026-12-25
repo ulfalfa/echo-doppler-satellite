@@ -20,7 +20,7 @@ const (
 	sendspinOutputLeadUS = 800_000 // from writing a frame to hearing it: the sink of the Echo adds about 630 ms
 	version              = "0.4.0"
 	maxActiveWakeWords   = 2 // the two wake word selects of Home Assistant
-	sensorInterval       = 30 * time.Second
+	sensorInterval       = 10 * time.Second
 	deviceInterval       = time.Second
 	logFileMax           = 256 << 10 // per log file; with the old one the history is twice this
 )
@@ -114,6 +114,9 @@ func main() {
 	}
 	sat := newSatellite(cfg, plat, mic, dets, ring, newStateStore(*statePath, saved), logger)
 	sat.restoreLight(saved.Light)
+	if saved.Chimes != nil {
+		sat.chimes.enabled.Store(*saved.Chimes)
+	}
 
 	apiLn, err := net.Listen("tcp", *apiAddr)
 	if err != nil {
@@ -155,6 +158,7 @@ func main() {
 	go func() { errc <- sat.serve(apiLn) }()
 	go func() { errc <- sat.serveWake(wakeLn) }()
 	sat.timers.openSink = openPaplay(*pulse, sinkLatencyMS)
+	sat.chimes.openSink = openPaplay(*pulse, sinkLatencyMS)
 	go sat.timers.run(ctx)
 	go sat.refreshSensors(ctx, sensorInterval)
 	go sat.watchMuteButton(ctx, deviceInterval)
