@@ -6,10 +6,6 @@
 
 LOG=/tmp/echosat.log
 
-# MPD_PASSWORD comes from a file that is not part of the repository
-MPD_PASSWORD=
-[ -r /etc/default/echosat ] && . /etc/default/echosat
-
 # Sanity checks
 test -x /usr/local/bin/echosat || exit 0
 test -x /usr/local/bin/mww-detect || exit 0
@@ -25,7 +21,7 @@ start() {
 		|| { echo "FAIL"; return 1; }
 	start-stop-daemon --start --quiet --background --make-pidfile \
 		--pidfile /var/run/echosat.pid \
-		--startas /bin/sh -- -c "exec /usr/local/bin/echosat -mpd-password '$MPD_PASSWORD' -detector /usr/local/bin/mww-detect -wake-word-dir /usr/local/share/mww -default-wake-words hey_jarvis -state /var/lib/echosat/state.json -sendspin :8928 >> $LOG 2>&1" \
+		--startas /bin/sh -- -c "exec /usr/local/bin/echosat -detector /usr/local/bin/mww-detect -wake-word-dir /usr/local/share/mww -default-wake-words hey_jarvis -state /var/lib/echosat/state.json -sendspin :8928 >> $LOG 2>&1" \
 		&& echo "OK" || echo "FAIL"
 }
 

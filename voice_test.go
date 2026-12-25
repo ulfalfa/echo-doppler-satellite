@@ -98,13 +98,10 @@ func TestFullConversation(t *testing.T) {
 	if err := result(t, done); err != nil {
 		t.Fatalf("runVoice: %v", err)
 	}
-	played, paused, resumed := plat.snapshot()
+	played := plat.playedURLs()
 	leds := sessionLEDs(sat)
 	if len(played) != 1 || played[0] != "http://ha.local:8123/api/tts_proxy/x.mp3" {
 		t.Errorf("played = %v", played)
-	}
-	if paused != 1 || resumed != 1 {
-		t.Errorf("music paused %d / resumed %d times, want 1 / 1", paused, resumed)
 	}
 	if len(leds) == 0 || leds[len(leds)-1] != ledOff {
 		t.Errorf("led patterns = %v, want to end with %q", leds, ledOff)
@@ -242,7 +239,7 @@ func TestPlaybackFailureIsReported(t *testing.T) {
 
 // playing reports how many URLs the fake player has been given.
 func (p *fakePlatform) playing() int {
-	played, _, _ := p.snapshot()
+	played := p.playedURLs()
 	return len(played)
 }
 
@@ -274,10 +271,6 @@ func TestWakeUpInterruptsTheSpokenAnswer(t *testing.T) {
 	ha.send(msgVoiceEvent, eventFrame(evRunEnd))
 	if err := result(t, second); err != nil {
 		t.Errorf("second session: %v", err)
-	}
-	_, paused, resumed := plat.snapshot()
-	if paused != 1 || resumed != 1 {
-		t.Errorf("music paused %d / resumed %d, want 1 / 1 (released after the interruption)", paused, resumed)
 	}
 }
 

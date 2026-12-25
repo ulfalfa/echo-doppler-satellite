@@ -15,8 +15,6 @@ import (
 type fakePlatform struct {
 	mu      sync.Mutex
 	played  []string
-	paused  int
-	resumed int
 	playErr error
 	clock   []time.Time
 
@@ -47,21 +45,10 @@ func (p *fakePlatform) PlayURL(ctx context.Context, url string) error {
 	return err
 }
 
-func (p *fakePlatform) PauseMusic() func() {
-	p.mu.Lock()
-	p.paused++
-	p.mu.Unlock()
-	return func() {
-		p.mu.Lock()
-		p.resumed++
-		p.mu.Unlock()
-	}
-}
-
-func (p *fakePlatform) snapshot() (played []string, paused, resumed int) {
+func (p *fakePlatform) playedURLs() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return append([]string(nil), p.played...), p.paused, p.resumed
+	return append([]string(nil), p.played...)
 }
 
 type frame struct {

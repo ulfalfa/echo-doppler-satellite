@@ -404,8 +404,6 @@ func (s *satellite) handleEvent(ctx context.Context, c *clientConn, active *acti
 // An interrupted answer is not reported: the new session replaces it.
 func (s *satellite) speak(parent context.Context, c *clientConn, urls ...string) {
 	s.setMusicLevel(0)
-	resume := s.plat.PauseMusic()
-	defer resume()
 	ctx, cancel := context.WithTimeout(parent, announceTimeout)
 	defer cancel()
 	err := s.playAll(ctx, urls...)

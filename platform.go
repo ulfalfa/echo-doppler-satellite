@@ -21,8 +21,6 @@ const (
 type platform interface {
 	// PlayURL plays an audio file or stream and returns when it has ended.
 	PlayURL(ctx context.Context, url string) error
-	// PauseMusic pauses MPD if it is playing and returns a function that resumes it.
-	PauseMusic() (resume func())
 	// SetMicMute mutes or unmutes the microphones in the DSP.
 	SetMicMute(muted bool) error
 	// MuteButton reports whether the mute button on the device is active.
@@ -42,7 +40,6 @@ type platform interface {
 // echoPlatform drives the Echo's own tools.
 type echoPlatform struct {
 	pulseServer string
-	mpdPassword string
 	player      string
 	wifiIface   string
 }
@@ -114,17 +111,6 @@ func downloadToTemp(ctx context.Context, url string) (string, error) {
 		return "", fmt.Errorf("download %s: %w", url, err)
 	}
 	return f.Name(), nil
-}
-
-func (p echoPlatform) PauseMusic() func() {
-	status, err := exec.Command("mpc", "-P", p.mpdPassword, "status").Output()
-	if err != nil || !strings.Contains(string(status), "[playing]") {
-		return func() {}
-	}
-	if err := exec.Command("mpc", "-P", p.mpdPassword, "pause").Run(); err != nil {
-		return func() {}
-	}
-	return func() { _ = exec.Command("mpc", "-P", p.mpdPassword, "play").Run() }
 }
 
 func (p echoPlatform) pactl(args ...string) ([]byte, error) {

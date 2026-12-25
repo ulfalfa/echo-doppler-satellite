@@ -109,14 +109,10 @@ func TestAnnouncementPlaysChimeAndMessageThenReportsFinished(t *testing.T) {
 	if !m.boolean(1) {
 		t.Error("announcement finished: success = false")
 	}
-	played, _, _ := plat.snapshot()
+	played := plat.playedURLs()
 	if !reflect.DeepEqual(played, []string{"http://ha/chime.mp3", "http://ha/msg.mp3"}) {
 		t.Errorf("played = %v, want chime then message", played)
 	}
-	waitFor(t, "the music to resume", func() bool { // after the report
-		_, paused, resumed := plat.snapshot()
-		return paused == 1 && resumed == 1
-	})
 }
 
 func TestAnnouncementWithoutMediaFails(t *testing.T) {
@@ -129,7 +125,7 @@ func TestAnnouncementWithoutMediaFails(t *testing.T) {
 	if m.boolean(1) {
 		t.Error("an announcement without media must report failure")
 	}
-	if played, _, _ := plat.snapshot(); len(played) != 0 {
+	if played := plat.playedURLs(); len(played) != 0 {
 		t.Errorf("played = %v, want nothing", played)
 	}
 }

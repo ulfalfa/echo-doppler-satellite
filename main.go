@@ -31,7 +31,6 @@ func main() {
 	iface := flag.String("iface", "wlan0", "network interface whose MAC address identifies the device")
 	pulse := flag.String("pulse", "unix:/var/run/pulse/native", "PulseAudio server for playback")
 	player := flag.String("player", "mpg123", "program that plays a URL")
-	mpdPassword := flag.String("mpd-password", "", "MPD password, used to pause music while answering")
 	ringGlob := flag.String("ring", "/sys/bus/i2c/devices/2-003[2-5]/all_leds", "files of the four LED chips of the ring")
 	patternDir := flag.String("ring-patterns", "/usr/local/etc/ledd", "directory with the ring patterns (NAME.animation)")
 	sendspinAddr := flag.String("sendspin", "", "address of the Sendspin client endpoint, e.g. :8928; empty disables it")
@@ -72,7 +71,7 @@ func main() {
 		version:      "2026.11.0",
 		serverInfo:   "echosat " + version,
 	}
-	plat := echoPlatform{pulseServer: *pulse, mpdPassword: *mpdPassword, player: *player, wifiIface: *iface}
+	plat := echoPlatform{pulseServer: *pulse, player: *player, wifiIface: *iface}
 	saved, err := loadState(*statePath)
 	if err != nil {
 		logger.Printf("state not restored, starting with defaults: %v", err)
